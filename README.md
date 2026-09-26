@@ -4,7 +4,7 @@
 ремонти, налаштування, ТО і ППР, лічильники, нагадування про обслуговування. Усі дані й
 налаштування обладнання зберігаються у вашій Google-таблиці.
 
-**Адреса застосунку:** <https://yuriybuz.github.io/Commercial-Intelligence-API/lines/>
+**Адреса застосунку:** <https://yuriybuz.github.io/lines/>
 (ту саму адресу відкривають і планшети, і комп'ютер керівника).
 
 Зміст:
@@ -119,7 +119,7 @@
 
 Нічого встановлювати не потрібно.
 
-1. Відкрийте <https://yuriybuz.github.io/Commercial-Intelligence-API/lines/> (Chrome, Edge або Safari).
+1. Відкрийте <https://yuriybuz.github.io/lines/> (Chrome, Edge або Safari).
 2. Оберіть **«Демо на цьому пристрої»** → **«Далі»**.
 3. Зачекайте повідомлення «Демо-дані готові» → **«Далі»**.
 4. Введіть «Назва пристрою» (будь-яку) → **«Почати роботу»**.
@@ -153,14 +153,14 @@
 
 1. У таблиці: **Розширення → Apps Script**. Відкриється редактор із файлом `Code.gs`.
 2. Перейменуйте `Code.gs` на **`Core.gs`** (⋮ біля назви → «Перейменувати») і замініть весь
-   його вміст на **повний вміст файлу** [`lines/assets/core.js`](https://github.com/YuriyBuz/Commercial-Intelligence-API/blob/main/lines/assets/core.js).
+   його вміст на **повний вміст файлу** [`assets/core.js`](https://github.com/YuriyBuz/lines/blob/main/assets/core.js).
    На GitHub зручно скористатися кнопкою «Copy raw file» (значок копіювання над текстом файлу).
 3. Додайте другий файл (кнопка **«+»** біля «Файли» → «Скрипт»), назвіть його **`Server`**
    (редактор сам додасть `.gs`) і вставте вміст
-   [`lines/apps-script/Server.gs`](https://github.com/YuriyBuz/Commercial-Intelligence-API/blob/main/lines/apps-script/Server.gs).
+   [`apps-script/Server.gs`](https://github.com/YuriyBuz/lines/blob/main/apps-script/Server.gs).
 4. **⚙ Налаштування проєкту** → увімкніть «Показувати файл маніфесту appsscript.json у редакторі».
    Поверніться до редактора, відкрийте `appsscript.json` і замініть його вміст на
-   [`lines/apps-script/appsscript.json`](https://github.com/YuriyBuz/Commercial-Intelligence-API/blob/main/lines/apps-script/appsscript.json).
+   [`apps-script/appsscript.json`](https://github.com/YuriyBuz/lines/blob/main/apps-script/appsscript.json).
    Якщо редактор не приймає пояс `Europe/Kyiv`, напишіть `Europe/Kiev`: це той самий пояс
    (стара назва), і «Початкове налаштування» вважає їх однаковими.
 5. Збережіть проєкт (значок дискети або Ctrl+S).
@@ -232,7 +232,7 @@
   приходять, описано в розділі [7](#7-нагадування).
 
 Також задайте **«Адреса застосунку»** (рядок `app_url` на тому ж аркуші) =
-`https://yuriybuz.github.io/Commercial-Intelligence-API/lines/`, щоб у листах була кнопка
+`https://yuriybuz.github.io/lines/`, щоб у листах була кнопка
 «Відкрити „Облік ліній“».
 
 Перевірка: **«Облік ліній → Надіслати звіт зараз»**. Звіт прийде, навіть якщо нічого

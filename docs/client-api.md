@@ -584,7 +584,7 @@ Operator.openWorkForm({ line_id: 'L2', mode: 'rule', rule_id: 'R3', heading: 'П
 
 ## 11. Локальний емулятор і наскрізні тести
 
-`tools/dev-server.mjs` (без залежностей) роздає `lines/` як сайт і відповідає на `/exec` як веб-застосунок Apps Script:
+`tools/dev-server.mjs` (без залежностей) роздає корінь репозиторію як сайт і відповідає на `/exec` як веб-застосунок Apps Script:
 виконує **справжні** `core.js` + `Server.gs` через `tools/gas-mock.mjs` над таблицею в памʼяті (`setup()` при старті).
 
 ```

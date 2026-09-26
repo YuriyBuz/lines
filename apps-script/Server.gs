@@ -2,17 +2,17 @@
    FOODLINE · Лінії — сервер Google Apps Script (Server.gs)
    API для планшетів і керівника (doGet / doPost), зберігання в Google-таблиці
    (SheetStore), блокування записів, листи, щоденний звіт, тригери, меню.
-   Уся бізнес-логіка — у Core.gs (вміст lines/assets/core.js, глобальний LinesCore).
+   Уся бізнес-логіка — у Core.gs (вміст assets/core.js, глобальний LinesCore).
 
    ЯК РОЗГОРНУТИ
    1. Створіть нову Google-таблицю (напр. «Облік ліній»).
    2. Розширення → Apps Script. У проєкті мають бути два файли:
-        Core.gs   — вставте ПОВНИЙ вміст lines/assets/core.js;
+        Core.gs   — вставте ПОВНИЙ вміст assets/core.js;
         Server.gs — вставте цей файл.
       Новий проєкт уже містить файл «Code.gs» (з function myFunction) — перейменуйте його на Core.gs
       (⋮ біля назви → Перейменувати) і замініть весь його вміст, або видаліть і створіть Core.gs заново.
    3. Налаштування проєкту (⚙) → увімкніть «Показувати файл маніфесту appsscript.json у редакторі»,
-      відкрийте appsscript.json і замініть його вміст на lines/apps-script/appsscript.json.
+      відкрийте appsscript.json і замініть його вміст на apps-script/appsscript.json.
       (Якщо редактор не приймає пояс «Europe/Kyiv», вкажіть «Europe/Kiev».)
    4. Відкрийте файл Server.gs (список функцій над кодом показує функції лише відкритого файлу:
       у Core.gs і appsscript.json функції setup немає), оберіть функцію setup → «Виконати» (або оновіть

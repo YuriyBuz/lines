@@ -1,4 +1,4 @@
-/* Модульні тести ядра lines/assets/core.js (node:test, без залежностей).
+/* Модульні тести ядра assets/core.js (node:test, без залежностей).
  * Запуск: cd lines && node --test tests/core.test.mjs
  * Часовий пояс заводу — Europe/Kyiv: влітку UTC+3, взимку UTC+2
  * (напр. 08:00 за Києвом 15.09.2026 = 05:00Z). */

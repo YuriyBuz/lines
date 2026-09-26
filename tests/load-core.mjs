@@ -1,6 +1,6 @@
 /* Завантаження assets/core.js у тестах Node.
  *
- * Чому не require(): lines/package.json має "type": "module", тож Node вважає
+ * Чому не require(): package.json має "type": "module", тож Node вважає
  * assets/core.js ES-модулем, і require()/import не віддадуть module.exports
  * (у ESM змінної `module` немає). Сам core.js — класичний скрипт (його ж вставляють
  * як Core.gs в Apps Script), тому виконуємо його як CommonJS-завантажувач:
