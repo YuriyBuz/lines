@@ -3643,7 +3643,26 @@ describe('v1.2: підтвердження особи в записах (auth)',
     }
   });
 
-  test('час запису має потрапити в строк токена (від входу − 10 хв до закінчення); пізнє надходження — не завада', () => {
+  test('чинний вхід: запис «заднім числом» (робота за вчора, зупинка годину тому) теж підтверджено', () => {
+    const f = authFixture('2026-09-15T08:00:00Z');
+    const tok = f.token('S1', '1234');                                   // 08:00 → діє до 22:00
+    f.setNow('2026-09-15T09:00:00Z');
+    const who = { staff_id: 'S1', op_token: tok };
+    // механік увійшов сьогодні й вносить ремонт, зроблений учора; оператор — зупинку, що почалася до його входу
+    assert.equal(f.ok(f.call('work', { id: 'w-old', ts: '2026-09-14T15:00:00Z', line_id: 'L1', work_type: 'repair', title: 'Заміна ременя', ...who })).work.auth, 'pin');
+    assert.equal(f.ok(f.call('event', { id: 'e-old', ts: '2026-09-15T07:10:00Z', line_id: 'L2', state: 'stop', ...who })).event.auth, 'pin');
+    assert.equal(f.ok(f.call('reading', { id: 'r-old', ts: '2026-09-13T10:00:00Z', meter_id: 'M2', value: 1, ...who })).reading.auth, 'pin');
+    // остання секунда строку — ще чинний; далі той самий «старий» запис уже не підтверджується
+    f.setNow('2026-09-15T22:00:00Z');
+    assert.equal(f.ok(f.call('work', { id: 'w-old2', ts: '2026-09-14T16:00:00Z', line_id: 'L1', work_type: 'lube', title: 'Змащення', ...who })).work.auth, 'pin');
+    f.setNow('2026-09-15T22:00:01Z');
+    assert.equal(f.ok(f.call('work', { id: 'w-old3', ts: '2026-09-14T17:00:00Z', line_id: 'L1', work_type: 'lube', title: 'Змащення', ...who })).work.auth, 'unverified');
+    // чужий токен не підтверджує й «заднім числом»
+    f.setNow('2026-09-15T09:30:00Z');
+    assert.equal(f.ok(f.call('work', { id: 'w-other', ts: '2026-09-14T15:00:00Z', line_id: 'L1', work_type: 'lube', title: 'Змащення', staff_id: 'S2', op_token: tok })).work.auth, 'unverified');
+  });
+
+  test('вхід уже скінчився (офлайн-черга): час запису має потрапити в строк токена (від входу − 10 хв до закінчення)', () => {
     const f = authFixture('2026-09-15T08:00:00Z');
     const tok = f.token('S1', '1234');                                   // 08:00 → діє до 22:00
     f.setNow('2026-09-16T09:00:00Z');                                    // записи надходять наступного дня (офлайн-черга)

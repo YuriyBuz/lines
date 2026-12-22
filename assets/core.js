@@ -1063,13 +1063,19 @@ var LinesCore = (function () {
       var c = caps(s);
       return { staff_id: s.id, name: s.name, level: tok.level, use: c.use, admin: c.admin && tok.level === 'pin' && env.ownSecret };
     }
-    /* як підтверджено особу автора запису (стовпець auth); ts — час запису, а не надходження (офлайн-черга):
-       pin / none — чинний токен цієї людини (вхід із PIN / без PIN); unknown — людини немає серед активних;
-       offline — планшет не мав зв'язку, PIN не перевірено; unverified — токена немає або він не діяв на час запису.
+    /* як підтверджено особу автора запису (стовпець auth):
+       pin / none — токен цієї людини (вхід із PIN / без PIN); unknown — людини немає серед активних;
+       offline — планшет не мав зв'язку, PIN не перевірено; unverified — токена немає або він не діяв.
+       Токен діє, якщо вхід ще чинний на момент надходження (тоді час запису може бути будь-яким: роботу чи зупинку
+       вносять і «заднім числом»), або якщо вхід уже скінчився, але час запису потрапляє в строк токена
+       (від входу − 10 хв до закінчення) — так надходять записи з офлайн-черги.
        Запис через це ніколи не відхиляється */
     function authOf(p, ts) {
-      var sid = toStr(p.staff_id), tok = sid ? verifyToken(p.op_token) : null, t = ts.getTime() / 1000;
-      if (tok && tok.staff_id === sid && t >= tok.iat - 600 && t <= tok.exp) return tok.level;
+      var sid = toStr(p.staff_id), tok = sid ? verifyToken(p.op_token) : null;
+      if (tok && tok.staff_id === sid) {
+        var t = ts.getTime() / 1000;
+        if (nowD().getTime() / 1000 <= tok.exp || (t >= tok.iat - 600 && t <= tok.exp)) return tok.level;
+      }
       if (!sid || !activePerson(sid)) return 'unknown';
       return toStr(p.auth_hint) === 'offline' ? 'offline' : 'unverified';
     }
