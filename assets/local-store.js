@@ -1,9 +1,12 @@
 /* =====================================================================
    FOODLINE · Лінії — локальний (демо) режим (local-store.js)
    LocalStore   — MemoryStore ядра, збережений у localStorage ('fl_lines_demo_v1'),
-                  із відкладеним записом і захистом від переповнення сховища.
-   LocalBackend — «сервер» у браузері: ядро (createApp) над LocalStore,
-                  PIN керівника 1234; листи (_notify) лише журналюються як 'preview'.
+                  із відкладеним записом і захистом від переповнення сховища; разом із даними
+                  зберігається випадковий секрет демо (ключ токенів входу).
+   LocalBackend — «сервер» у браузері: ядро (createApp) над LocalStore. Працівники входять як на
+                  справжньому сервері (login: PIN перевіряє ядро, невдалі спроби обмежено);
+                  аварійний PIN власника — 1234; листи (_notify) лише журналюються як 'preview'.
+                  Довідник персоналу в демо не підключається: людей ведуть вручну.
    Дані демо-режиму живуть ЛИШЕ на цьому пристрої.
    ===================================================================== */
 var LocalStore = (function () {
@@ -43,6 +46,7 @@ var LocalStore = (function () {
     revive(this.data);
     this.savedAt = saved && saved.saved ? saved.saved : null;
     this.createdAt = saved && saved.created ? saved.created : null;
+    this.secret = saved && typeof saved.secret === 'string' ? saved.secret : '';   // секрет демо (env.secret ядра)
     this.lastError = null;
     this.onError = null;           // fn(error) — викликається, якщо зберегти не вдалося
     this._timer = null;
@@ -68,10 +72,16 @@ var LocalStore = (function () {
   LocalStore.prototype.isEmpty = function () {
     return !(this.data.lines && this.data.lines.length) && !(this.data.settings && this.data.settings.length);
   };
+  /* секрет демо: випадковий, створюється раз і зберігається разом із даними (переживає «Скинути демо-дані»,
+     щоб вхід оператора на цьому пристрої лишався чинним) */
+  LocalStore.prototype.ensureSecret = function () {
+    if (!this.secret) { this.secret = randomHex(32); this._dirty = true; }
+    return this.secret;
+  };
   LocalStore.prototype._write = function () {
     var now = new Date().toISOString();
     if (!this.createdAt) this.createdAt = now;
-    window.localStorage.setItem(this.key, JSON.stringify({ v: 1, created: this.createdAt, saved: now, data: this.data }));
+    window.localStorage.setItem(this.key, JSON.stringify({ v: 1, created: this.createdAt, saved: now, secret: this.secret, data: this.data }));
     this.savedAt = now;
   };
   /* негайний запис; за переповнення — прибираємо найстаріші записи журналів і пробуємо ще */
@@ -129,6 +139,14 @@ var LocalStore = (function () {
   function isQuota(e) {
     return e && (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED' || e.code === 22 || e.code === 1014);
   }
+  function randomHex(bytes) {
+    var a = [], i, s = '';
+    var c = typeof crypto !== 'undefined' && crypto && typeof crypto.getRandomValues === 'function' ? crypto : null;
+    if (c) { a = new Uint8Array(bytes); c.getRandomValues(a); }
+    else for (i = 0; i < bytes; i++) a.push(Math.floor(Math.random() * 256));
+    for (i = 0; i < bytes; i++) s += (a[i] < 16 ? '0' : '') + a[i].toString(16);
+    return s;
+  }
 
   return LocalStore;
 })();
@@ -136,11 +154,21 @@ var LocalStore = (function () {
 var LocalBackend = (function () {
   'use strict';
 
-  var ADMIN_PIN = '1234';
+  var ADMIN_PIN = '1234';                // аварійний PIN власника (у демо — він же в підказці входу)
   var JOB_EVERY = 3600000;
+  var PIN_FAILS = 5, PIN_WINDOW = 600000;   // невірних PIN на людину за 10 хв (на сервері те саме робить Server.gs)
   var store = null, app = null, ready = null, jobTimer = null, lastSeed = null;
+  var fails = {};                        // '#'+staff_id → {n, t, last} — лише в пам'яті вкладки
 
-  function createAppFor(s) { return LinesCore.createApp(s, {}); }
+  function createAppFor(s) { return LinesCore.createApp(s, { secret: s.ensureSecret() }); }
+
+  /* демо-дані попередньої версії (без секрету): керівник демо не мав PIN — задаємо той, що в підказці входу */
+  function upgradeDemo(s) {
+    (s.data.staff || []).forEach(function (r) {
+      var p = LinesCore.norm('staff', r);
+      if (p.id === 'S7' && p.name === 'Марина Кравченко' && p.role === 'manager' && p.source !== 'ref' && !p.pin) { r.pin = '1234'; s._dirty = true; }
+    });
+  }
 
   /* ініціалізація (ліниво): завантаження збережених даних або засівання демо; → Promise<{seeded, summary}> */
   function init() {
@@ -151,8 +179,10 @@ var LocalBackend = (function () {
         try {
           store = new LocalStore();
           var seeded = false;
-          if (store.isEmpty()) { lastSeed = LinesCore.seedDemo(store, {}, { now: new Date() }); store.save(); seeded = true; }
+          if (store.isEmpty()) { lastSeed = LinesCore.seedDemo(store, {}, { now: new Date() }); seeded = true; }
+          else if (!store.secret) upgradeDemo(store);
           app = createAppFor(store);
+          store.save();                  // новий секрет (і демо-дані) — одразу на диск
           runJobs();
           if (!jobTimer) jobTimer = setInterval(runJobs, JOB_EVERY);
           bindSave();
@@ -207,7 +237,28 @@ var LocalBackend = (function () {
     } catch (e) { console.warn('LocalBackend: перевірка строків ТО', e); }
   }
 
-  /* запит до «сервера» → Promise<відповідь ядра> (ніколи не відхиляється) */
+  function errOut(code, message) { return { ok: false, error: code, message: message || LinesCore.ERR_MSG[code] || code }; }
+  /* демо працює без сервера — довідник персоналу підключити нікуди (і люди демо зникли б зі списків) */
+  function wantsRef(op) {
+    return !!op && op.action === 'settings_save' && !!op.values && typeof op.values === 'object' &&
+      String(op.values.staff_source === null || op.values.staff_source === undefined ? '' : op.values.staff_source).trim() !== '';
+  }
+  /* вхід працівника: після PIN_FAILS різних невірних PIN — пауза до кінця вікна (той самий PIN повторно не рахується) */
+  function loginLimited(r, ctx) {
+    var key = '#' + String(r.staff_id === null || r.staff_id === undefined ? '' : r.staff_id), f = fails[key], now = Date.now();
+    if (!f || now - f.t >= PIN_WINDOW) f = fails[key] = { n: 0, t: now, last: '' };
+    if (f.n >= PIN_FAILS) return errOut('RATE_LIMIT');
+    var res = app.handle(r, ctx);
+    if (res && res.ok) delete fails[key];
+    else if (res && res.error === 'BAD_PIN') {
+      var h = LinesCore.sha256('pin:' + String(r.pin));
+      if (f.last !== h) { f.last = h; f.n++; }
+    }
+    return res;
+  }
+
+  /* запит до «сервера» → Promise<відповідь ядра> (ніколи не відхиляється). Як у Server.gs: аварійний PIN → ctx.admin,
+     особистий вхід (op_token) і підтвердження особи в записах перевіряє ядро */
   function handle(req) {
     return init().then(function () {
       var r = {};
@@ -215,8 +266,13 @@ var LocalBackend = (function () {
       var ctx = { admin: r.admin !== undefined && String(r.admin) === ADMIN_PIN, device: String(r.device || '') };
       delete r.admin;
       delete r.token;
+      delete r._ref;                     // довідник передає лише хост; у демо його немає
+      if (wantsRef(r) || (r.action === 'batch' && Array.isArray(r.ops) && r.ops.some(wantsRef))) {
+        return errOut('BAD_REQUEST', 'Довідник персоналу підключається до таблиці підприємства — у демо-режимі людей ведуть вручну');
+      }
       var info = LinesCore.ACTIONS[r.action] || {};
-      var res = info.write ? store.lock(function () { return app.handle(r, ctx); }) : app.handle(r, ctx);
+      var res = r.action === 'login' ? loginLimited(r, ctx)
+        : info.write ? store.lock(function () { return app.handle(r, ctx); }) : app.handle(r, ctx);
       logPreview(popNotify(res));
       return res;
     }, function (e) {

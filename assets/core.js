@@ -1,7 +1,7 @@
 /* =====================================================================
    FOODLINE · Лінії — спільне ядро (core.js)
    Схема таблиць, мітки, нормалізація рядків, MemoryStore, уся бізнес-логіка
-   (createApp → handle), демо-дані (seedDemo), sha256.
+   (createApp → handle), демо-дані (seedDemo), sha256 / hmac.
    Працює БЕЗ ЗМІН у трьох середовищах:
      • браузер (<script src="assets/core.js">) → глобальна змінна LinesCore;
      • Node (require / vm) → module.exports;
@@ -11,13 +11,15 @@
 var LinesCore = (function () {
   'use strict';
 
-  var VERSION = '1.1.0';
+  var VERSION = '1.2.0';
   var MIN = 60000, HOUR = 3600000, DAY = 86400000;
   var FUTURE_SLACK = 2 * MIN;            // допуск на розбіжність годинників клієнта
   var MAX_BACKDATE = 45 * DAY;           // найдавніший час події / чек-листа / показника з клієнта
   var MAX_BACKDATE_WORK = 366 * DAY;     // робота може вноситися «заднім числом» до року
   var ORDER_WINDOW = 45 * DAY;           // вікно пошуку опорної події для записів «із минулого»
   var ID_RE = /^[A-Za-z0-9_.:\-]{1,80}$/;
+  var PIN_RE = /^\d{4,8}$/;
+  var DEMO_SECRET = 'lines-demo-secret';   // типовий секрет (демо, тести); справжній передає хост — env.secret
 
   /* ------------------------------ дрібні утиліти ------------------------------ */
 
@@ -100,6 +102,43 @@ var LinesCore = (function () {
     var out = [];
     for (var i = 0; i < arr.length; i++) { var s = toStr(arr[i]).toLowerCase(); if (s) out.push(s); }
     return uniq(out);
+  }
+  /* порівняння без раннього виходу (PIN, підпис токена) */
+  function safeEq(a, b) {
+    a = String(a === null || a === undefined ? '' : a); b = String(b === null || b === undefined ? '' : b);
+    var diff = a.length ^ b.length;
+    for (var i = 0; i < b.length; i++) diff |= (i < a.length ? a.charCodeAt(i) : 0) ^ b.charCodeAt(i);
+    return diff === 0;
+  }
+  /* ролі доступу: «mech.use zip.use», через пробіл / кому / крапку з комою → масив у нижньому регістрі без повторів */
+  var ROLE_RE = /^[a-z][a-z0-9_]*(\.[a-z0-9_]+)?$/;            // роль у довіднику: <домен>.<рівень> або одне слово
+  var LIST_RE = /^[a-z0-9][a-z0-9_\-]*(\.[a-z0-9_\-]+)?$/;     // у списках налаштувань — ще й ID посади (pos-010)
+  function roleTokens(v) {
+    if (isBlank(v)) return [];
+    var arr = String(Array.isArray(v) ? v.join(' ') : v).split(/[\s,;]+/), out = [];
+    for (var i = 0; i < arr.length; i++) { var s = arr[i].trim().toLowerCase(); if (s) out.push(s); }
+    return uniq(out);
+  }
+  /* список ролей у налаштуваннях: «-» — нікому; інакше — коректні ролі / ID посад через пробіл */
+  function isDash(v) { return /^[\-–—]+$/.test(toStr(v)); }
+  function listTokens(v) { return roleTokens(v).filter(function (t) { return LIST_RE.test(t); }); }
+  /* ключ сортування за українською абеткою (ґ після г, є після е, і / ї після и; апостроф не враховується) */
+  var UK_ABC = 'абвгґдеєжзиіїйклмнопрстуфхцчшщьюя';
+  function ukKey(v) {
+    var s = toStr(v).toLowerCase(), out = '';
+    for (var i = 0; i < s.length; i++) {
+      var ch = s.charAt(i), k = UK_ABC.indexOf(ch), c = s.charCodeAt(i);
+      if (k >= 0) out += String.fromCharCode(0x0430 + k);
+      else if (c >= 0x0400 && c <= 0x04ff) out += String.fromCharCode(0x0500 + (c & 0xff));   // інша кирилиця — після «я»
+      else if (ch !== '\'' && ch !== 'ʼ' && ch !== '’' && ch !== '`') out += ch;
+    }
+    return out;
+  }
+  /* ID Google-таблиці з її адреси (…/d/<ID>/…, …?id=<ID>) або сам ID; '' — на адресу таблиці не схоже */
+  function sheetId(v) {
+    var s = toStr(v), m = /\/d\/([A-Za-z0-9_\-]{5,})/.exec(s) || /[?&](?:id|key)=([A-Za-z0-9_\-]{5,})/.exec(s);
+    if (m) return m[1];
+    return /^[A-Za-z0-9_\-]{5,}$/.test(s) ? s : '';
   }
 
   /* детермінований генератор псевдовипадкових чисел (для демо-даних) */
@@ -201,13 +240,16 @@ var LinesCore = (function () {
     return new Date(t);
   }
   function defaultEnv() {
-    return { now: function () { return new Date(); }, uuid: uuid, dayKey: defDayKey, dayStart: defDayStart, parts: null, custom: false };
+    return { now: function () { return new Date(); }, uuid: uuid, dayKey: defDayKey, dayStart: defDayStart, parts: null, custom: false,
+      secret: DEMO_SECRET, ownSecret: false };
   }
   function makeEnv(e) {
     e = e || {};
     var d = defaultEnv();
     var dk = typeof e.dayKey === 'function' ? e.dayKey : d.dayKey;
     var ds = typeof e.dayStart === 'function' ? e.dayStart : d.dayStart;
+    // секрет хоста — ключ підписів (хеш PIN, токени входу); без нього діє типовий, відомий усім
+    var own = typeof e.secret === 'string' && e.secret !== '' && e.secret !== DEMO_SECRET;
     return {
       now: typeof e.now === 'function' ? e.now : d.now,
       uuid: typeof e.uuid === 'function' ? e.uuid : d.uuid,
@@ -215,7 +257,9 @@ var LinesCore = (function () {
       dayStart: ds,
       parts: typeof e.parts === 'function' ? e.parts : null,
       // власні dayKey/dayStart (напр. Utilities у GAS) — тоді Intl не використовуємо взагалі
-      custom: dk !== defDayKey || ds !== defDayStart
+      custom: dk !== defDayKey || ds !== defDayStart,
+      secret: own ? e.secret : DEMO_SECRET,
+      ownSecret: own
     };
   }
   /* часовий пояс: сам пояс → його застарілий/новий синонім (старі ICU не знають Europe/Kyiv) → null */
@@ -294,7 +338,11 @@ var LinesCore = (function () {
     due_status: { ok: 'У нормі', soon: 'Скоро', due: 'Потрібно виконати', none: 'Без інтервалу' },
     notice_kind: { digest: 'Щоденний звіт', due: 'Настав строк ТО', checklist: 'Зауваження в чек-листі', repair: 'Ремонт / аварійна зупинка', test: 'Тест' },
     notice_status: { sent: 'Надіслано', error: 'Помилка', preview: 'Демо: не надсилалося' },
+    // як підтверджено особу автора запису (порожньо — запис, зроблений до появи підтвердження)
+    auth: { pin: 'PIN', none: 'Без PIN', offline: 'Офлайн, PIN не перевірено', unverified: 'Не підтверджено', unknown: 'Немає в списку персоналу' },
+    staff_source: { ref: 'Довідник', manual: 'Вручну' },
     // допоміжні набори (не зберігаються в таблицях як enum)
+    pin_policy: { if_set: 'Питати PIN, якщо він є', required: 'Без PIN не працює ніхто', off: 'Не питати PIN' },
     day_status: { miss: 'Без чек-листа або завершення', warn: 'Із зауваженнями', ok: 'Перевірки виконано', cont: 'Робота без запуску', idle: 'Не працювала' },
     check_value: { ok: 'Норма', fail: 'Зауваження', na: 'Н/З' },
     criterion: { days: 'Календар', hours: 'Мотогодини', meter: 'Лічильник' }
@@ -305,13 +353,17 @@ var LinesCore = (function () {
   (function buildRev() {
     for (var set in LABELS) {
       var m = {};
-      for (var code in LABELS[set]) { m[enumKey(code)] = code; m[enumKey(LABELS[set][code])] = code; }
+      for (var code in LABELS[set]) {
+        m[enumKey(code)] = code; m[enumKey(LABELS[set][code])] = code;
+        // точний код / мітка (так їх пише саме ядро) — без нормалізації рядка
+        m[code] = code; m[LABELS[set][code]] = code;
+      }
       REV[set] = m;
     }
   })();
   function toEnum(set, v, free) {
     if (isBlank(v)) return '';
-    var m = REV[set], code = m ? m[enumKey(v)] : '';
+    var m = REV[set], code = m ? (typeof v === 'string' && has(m, v) ? m[v] : m[enumKey(v)]) : '';
     if (code) return code;
     return free ? toStr(v) : '';
   }
@@ -396,9 +448,10 @@ var LinesCore = (function () {
     return c;
   }
   var SRV = { service: true };
+  /* спільний хвіст журналів; auth — як підтверджено особу автора запису (ставить сервер, див. authOf) */
   function logTail() {
-    return [col('device', 'Пристрій'), col('created', 'Записано', 'date'),
-      col('void', 'Анульовано', 'bool'), col('void_note', 'Причина анулювання')];
+    return [col('device', 'Пристрій'), col('created', 'Записано', 'date'), col('auth', 'Підтвердження особи', 'enum:auth'),
+      col('void', 'Анульовано', 'bool'), col('void_note', 'Причина анулювання'), col('void_by', 'Хто анулював')];
   }
 
   var SCHEMA = {
@@ -447,9 +500,19 @@ var LinesCore = (function () {
       col('last_date', 'Останнє виконання', 'date', SRV), col('last_hours', 'Мотогодини при виконанні', 'num', SRV),
       col('last_meter', 'Лічильник при виконанні', 'num', SRV), col('last_work_id', 'ID останньої роботи', 'id', SRV),
       col('sort', 'Порядок', 'num'), col('active', 'Активний', 'bool', { def: true }), col('created', 'Створено', 'date')] },
+    /* «Персонал»: з довідника підприємства (source = ref; тоді рядки оновлює importStaff, у застосунку змінюються
+       лише «Лінії») або вручну (source = manual). role — роль в обліку (для рядків із довідника — похідна, для показу);
+       порожня роль береться з тексту посади (аркуш попередньої версії, де роль стояла в стовпці «Посада»).
+       pin — лише для рядків, заведених вручну; для довідника зберігається тільки pin_hash (ключований хеш) */
     staff: { sheet: 'Персонал', pk: 'id', kind: 'config', cols: [
-      col('id', 'ID', 'id'), col('name', 'ПІБ'), col('role', 'Посада', 'enum:role', { def: 'operator' }),
-      col('line_ids', 'Лінії', 'ids'), col('email', 'Email'), col('pin', 'PIN', 'str', { secret: true, pin: true }),
+      col('id', 'ID', 'id'), col('name', 'ПІБ'), col('short_name', 'ПІБ коротко'), col('position', 'Посада'),
+      col('department', 'Підрозділ'), col('pos_id', 'ID посади', 'str', SRV),
+      col('role', 'Роль в обліку', 'enum:role', { def: 'operator', alt: 'position' }),
+      col('roles', 'Ролі доступу', 'str', SRV), col('line_ids', 'Лінії', 'ids'), col('email', 'Email'),
+      col('pin', 'PIN', 'str', { secret: true, pin: true }),
+      col('pin_hash', 'PIN (хеш)', 'str', { service: true, secret: true }),
+      col('source', 'Джерело', 'enum:staff_source', { def: 'manual', service: true }),
+      col('synced', 'Оновлено з довідника', 'date', SRV),
       col('sort', 'Порядок', 'num'), col('active', 'Активний', 'bool', { def: true })] },
     events: { sheet: 'Журнал стану', pk: 'id', kind: 'log', cols: [
       col('id', 'ID', 'id'), col('ts', 'Час', 'date'), col('line_id', 'ID лінії', 'id'), col('state', 'Стан', 'enum:state'),
@@ -476,14 +539,16 @@ var LinesCore = (function () {
       col('line_id', 'ID лінії', 'id'), col('unit_id', 'ID агрегату', 'id'), col('work_type', 'Вид', 'enum:work_type'),
       col('rule_id', 'ID регламенту', 'id'), col('title', 'Що зроблено'), col('description', 'Опис'),
       col('cause', 'Причина / несправність'), col('parts', 'Замінені деталі'), col('params', 'Параметри налаштування'),
-      col('product', 'Продукт / формат'), col('performer', 'Виконавець'), col('staff_id', 'ID працівника', 'id'),
+      col('product', 'Продукт / формат'), col('performer', 'Виконавець'), col('performer_id', 'ID виконавця', 'id'),
+      col('staff_id', 'ID працівника', 'id'),
       col('duration_min', 'Тривалість, хв', 'num'), col('downtime_min', 'Простій, хв', 'num'),
       col('hours_at', 'Мотогодини лінії', 'num'), col('meter_at', 'Лічильник', 'num'),
       col('status', 'Статус', 'enum:work_status', { def: 'done' })].concat(logTail()) },
     readings: { sheet: 'Показники лічильників', pk: 'id', kind: 'log', cols: [
       col('id', 'ID', 'id'), col('ts', 'Час', 'date'), col('meter_id', 'ID лічильника', 'id'),
       col('line_id', 'ID лінії', 'id'), col('unit_id', 'ID агрегату', 'id'), col('value', 'Значення', 'num'),
-      col('mode', 'Тип обліку', 'enum:meter_mode'), col('operator', 'Оператор'), col('event_id', 'ID події', 'id'),
+      col('mode', 'Тип обліку', 'enum:meter_mode'), col('operator', 'Оператор'), col('staff_id', 'ID працівника', 'id'),
+      col('event_id', 'ID події', 'id'),
       col('note', 'Примітка'), col('reset', 'Лічильник скинуто / замінено', 'bool')].concat(logTail()) },
     notices: { sheet: 'Сповіщення', pk: 'id', kind: 'system', cols: [
       col('id', 'ID', 'id'), col('ts', 'Час', 'date'), col('kind', 'Тип', 'enum:notice_kind'), col('key', 'Ключ'),
@@ -497,12 +562,13 @@ var LinesCore = (function () {
     'events', 'checks', 'answers', 'works', 'readings', 'notices', 'plan'];
   var LOG_TABLES = ['events', 'checks', 'answers', 'works', 'readings'];
   var EDITABLE = { lines: 1, units: 1, items: 1, meters: 1, rules: 1, staff: 1 };
-  var COLS = {};
+  var COLS = {}, ALTS = {};
   (function () {
     for (var t in SCHEMA) {
-      var m = {};
-      SCHEMA[t].cols.forEach(function (c) { m[c.k] = c; });
+      var m = {}, alts = [];
+      SCHEMA[t].cols.forEach(function (c) { m[c.k] = c; if (c.alt && c.base === 'enum') alts.push(c); });
       COLS[t] = m;
+      if (alts.length) ALTS[t] = alts;
     }
   })();
 
@@ -529,7 +595,23 @@ var LinesCore = (function () {
     { key: 'stop_reasons', type: 'list', def: ['Немає сировини / тари', 'Очікування', 'Перерва', 'Мікрозупинка / застрягання', 'Налагодження', 'Інше'], note: 'Причини простою (через крапку з комою)' },
     { key: 'products', type: 'list', def: [], note: 'Продукти / формати для підказок (через крапку з комою)' },
     { key: 'app_url', type: 'str', def: '', note: 'Адреса застосунку (для посилань у листах)' },
-    { key: 'sheet_url', type: 'str', def: '', admin: true, service: true, note: 'Посилання на таблицю (заповнюється автоматично)' }
+    // персонал із довідника підприємства: задано staff_source — список людей, ролі й PIN беруться звідти
+    { key: 'staff_source', type: 'sheet', def: '', admin: true,
+      note: 'Довідник персоналу: посилання на Google-таблицю довідника або її ID. Порожньо — людей ведуть вручну в «Персонал»' },
+    { key: 'staff_ref_employees', type: 'str', def: '_REF_Employees', admin: true, note: 'Аркуш довідника зі списком працівників' },
+    { key: 'staff_ref_positions', type: 'str', def: '_REF_Positions', admin: true, note: 'Аркуш довідника з посадами та їхніми типовими ролями' },
+    { key: 'roles_use', type: 'tokens', def: 'line.use mech.use mech.admin shift.master', admin: true,
+      note: 'Кому можна працювати на планшетах ліній: ролі з довідника або ID посад, через пробіл (напр. line.use POS-010)' },
+    { key: 'roles_admin', type: 'tokens', def: 'line.admin mech.admin admin', admin: true,
+      note: 'Кому відкрито «Керівництво» за власним PIN: ролі з довідника або ID посад, через пробіл' },
+    { key: 'roles_notify', type: 'tokens', def: 'line.admin mech.admin', admin: true,
+      note: 'Хто отримує всі листи на свій email із довідника: ролі або ID посад, через пробіл; «-» — ніхто' },
+    { key: 'pin_policy', type: 'choice', def: 'if_set', values: ['if_set', 'required', 'off'],
+      note: 'PIN на планшеті: if_set — питати в тих, у кого він є; required — без PIN не працює ніхто; off — не питати' },
+    { key: 'operator_session_hours', type: 'num', def: 14, min: 1, max: 72, note: 'Скільки годин діє вхід працівника на планшеті' },
+    { key: 'sheet_url', type: 'str', def: '', admin: true, service: true, note: 'Посилання на таблицю (заповнюється автоматично)' },
+    { key: 'staff_synced_at', type: 'str', def: '', admin: true, service: true, note: 'Коли персонал востаннє оновлено з довідника (заповнюється автоматично)' },
+    { key: 'staff_sync_note', type: 'str', def: '', admin: true, service: true, note: 'Підсумок останнього оновлення персоналу з довідника (заповнюється автоматично)' }
   ];
   var META_BY_KEY = {};
   var DEFAULT_SETTINGS = {};
@@ -559,6 +641,10 @@ var LinesCore = (function () {
       case 'choice': { var s = toStr(v).toLowerCase(); return meta.values.indexOf(s) >= 0 ? s : meta.def; }
       case 'list': return toList(v);
       case 'emails': return toEmails(v).filter(isEmail);
+      // список ролей: некоректні слова відкидаються; не лишилося жодного — типовий; «-» — нікому
+      case 'tokens': { if (isDash(v)) return '-'; var tk = listTokens(v); return tk.length ? tk.join(' ') : meta.def; }
+      // адреса таблиці довідника: не схоже на таблицю — як порожньо (персонал ведуть вручну)
+      case 'sheet': return sheetId(v) ? toStr(v) : meta.def;
       default: return toStr(v);
     }
   }
@@ -569,6 +655,7 @@ var LinesCore = (function () {
       case 'emails': return toEmails(v).join(', ');
       case 'bool': return v ? 'так' : 'ні';
       case 'num': return v === null || v === undefined ? '' : String(v);
+      case 'tokens': return isDash(v) ? '-' : roleTokens(v).join(' ');
       default: return toStr(v);
     }
   }
@@ -625,6 +712,17 @@ var LinesCore = (function () {
       var c = s.cols[i], v = raw[c.k];
       if (v === undefined && raw[c.t] !== undefined) v = raw[c.t];
       out[c.k] = normVal(c, v, kit);
+    }
+    // порожній enum із запасним стовпцем (alt): значення береться звідти, якщо там мітка цього набору
+    var alts = ALTS[table];
+    if (alts) {
+      for (var j = 0; j < alts.length; j++) {
+        var ac = alts[j], own = raw[ac.k], other = COLS[table][ac.alt], a = raw[other.k];
+        if (own === undefined) own = raw[ac.t];
+        if (a === undefined) a = raw[other.t];
+        var code = isBlank(own) ? toEnum(ac.set, a) : '';
+        if (code) out[ac.k] = code;
+      }
     }
     return out;
   }
@@ -696,7 +794,7 @@ var LinesCore = (function () {
   MemoryStore.prototype.lock = function (fn) { return fn(); };
   MemoryStore.prototype.toJSON = function () { return this.data; };
 
-  /* ------------------------------ SHA-256 (чистий JS) ------------------------------ */
+  /* ------------------------------ SHA-256 і HMAC-SHA256 (чистий JS) ------------------------------ */
 
   var K256 = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -723,8 +821,9 @@ var LinesCore = (function () {
     }
     return out;
   }
-  function sha256(msg) {
-    var bytes = utf8Bytes(String(msg === null || msg === undefined ? '' : msg));
+  /* байти (0–255) → 32 байти SHA-256; вхідний масив не змінюється */
+  function sha256Bytes(input) {
+    var bytes = input.slice();
     var len = bytes.length, hi = Math.floor(len * 8 / 4294967296), lo = (len * 8) >>> 0, i;
     bytes.push(0x80);
     while (bytes.length % 64 !== 56) bytes.push(0);
@@ -755,24 +854,53 @@ var LinesCore = (function () {
       H[0] = (H[0] + a) | 0; H[1] = (H[1] + b) | 0; H[2] = (H[2] + c) | 0; H[3] = (H[3] + d) | 0;
       H[4] = (H[4] + e) | 0; H[5] = (H[5] + f) | 0; H[6] = (H[6] + g) | 0; H[7] = (H[7] + h) | 0;
     }
+    var out = new Array(32);
+    for (i = 0; i < 8; i++) {
+      out[4 * i] = (H[i] >>> 24) & 255; out[4 * i + 1] = (H[i] >>> 16) & 255; out[4 * i + 2] = (H[i] >>> 8) & 255; out[4 * i + 3] = H[i] & 255;
+    }
+    return out;
+  }
+  function hexOf(bytes) {
     var hex = '';
-    for (i = 0; i < 8; i++) { var s = (H[i] >>> 0).toString(16); while (s.length < 8) s = '0' + s; hex += s; }
+    for (var i = 0; i < bytes.length; i++) hex += (bytes[i] < 16 ? '0' : '') + bytes[i].toString(16);
     return hex;
   }
-  var PIN_RE = /^\d{4,8}$/;
-  function pinHash(id, pin) { return pin ? sha256(String(id) + ':' + String(pin)) : null; }
+  /* рядок (UTF-8) або масив байтів → байти */
+  function toBytes(v) {
+    if (v !== null && typeof v === 'object' && typeof v.length === 'number') {
+      var out = new Array(v.length);
+      for (var i = 0; i < v.length; i++) out[i] = v[i] & 255;
+      return out;
+    }
+    return utf8Bytes(String(v === null || v === undefined ? '' : v));
+  }
+  function sha256(msg) { return hexOf(sha256Bytes(toBytes(msg))); }
+  /* HMAC-SHA256 (RFC 2104) → hex; ключ і повідомлення — рядки (UTF-8) або масиви байтів */
+  function hmac(key, msg) {
+    var k = toBytes(key), ipad = new Array(64), opad = new Array(64);
+    if (k.length > 64) k = sha256Bytes(k);
+    for (var i = 0; i < 64; i++) {
+      var b = i < k.length ? k[i] : 0;
+      ipad[i] = b ^ 0x36; opad[i] = b ^ 0x5c;
+    }
+    return hexOf(sha256Bytes(opad.concat(sha256Bytes(ipad.concat(toBytes(msg))))));
+  }
 
   /* ------------------------------ помилки ------------------------------ */
 
   var ERR_MSG = {
     BAD_TOKEN: 'Невірний токен доступу',
-    ADMIN_REQUIRED: 'Потрібен PIN керівника',
+    ADMIN_REQUIRED: 'Потрібен вхід керівника',
     BAD_REQUEST: 'Некоректний запит',
     NOT_FOUND: 'Запис не знайдено',
     UNKNOWN_ACTION: 'Невідома дія',
     LOCKED: 'Сервер зайнятий іншим записом, спробуйте ще раз',
     SERVER_ERROR: 'Помилка сервера',
-    RATE_LIMIT: 'Забагато спроб, зачекайте кілька хвилин'
+    RATE_LIMIT: 'Забагато спроб, зачекайте кілька хвилин',
+    BAD_PIN: 'Невірний PIN',
+    PIN_REQUIRED: 'Введіть PIN',
+    PIN_NOT_SET: 'Для вас не задано PIN — зверніться до адміністратора',
+    NO_ACCESS: 'Немає доступу до обліку ліній — зверніться до керівника'
   };
   function AppError(code, message) {
     var e = new Error(message || ERR_MSG[code] || code);
@@ -790,19 +918,25 @@ var LinesCore = (function () {
     return { ok: false, error: 'SERVER_ERROR', message: ERR_MSG.SERVER_ERROR + ': ' + String((e && e.message) || e) };
   }
 
-  /* дії API: write — змінює дані (хост бере store.lock); admin — потрібен PIN керівника */
+  /* дії API: write — змінює дані (хост бере store.lock); admin — потрібні права керівника (особистий вхід із PIN
+     або аварійний PIN власника); solo — лише окремим запитом, не в пакеті (login — хост обмежує кількість спроб;
+     staff_sync — хост сам читає довідник); host — хост додає до запиту дані (staff_sync: req._ref) */
   var ACTIONS = {
     ping: {}, bootstrap: {}, line: {}, check_detail: {}, history: {}, dashboard: {}, plan: {},
+    login: { solo: true },
     event: { write: true }, checklist: { write: true }, work: { write: true }, reading: { write: true }, batch: { write: true },
     admin_check: { admin: true }, save: { admin: true, write: true }, remove: { admin: true, write: true },
     'void': { admin: true, write: true }, settings_save: { admin: true, write: true },
-    digest_preview: { admin: true }, notices: { admin: true }, recompute: { admin: true, write: true }
+    digest_preview: { admin: true }, notices: { admin: true }, recompute: { admin: true, write: true },
+    staff_sync: { admin: true, write: true, host: true, solo: true }
   };
 
   /* =====================================================================
      createApp(store, env) — уся бізнес-логіка + маршрутизатор дій API
      Прямі методи повертають Date-об'єкти та кидають AppError;
      app.handle() ніколи не кидає і повертає JSON-сумісну відповідь (wire).
+     env: now, uuid, dayKey / dayStart / parts (час заводу) і secret — секрет хоста, яким підписано
+     хеші PIN і токени входу (клієнтам він не передається ніколи).
      ===================================================================== */
   function createApp(store, envIn) {
     if (!store) throw new Error('LinesCore.createApp: потрібне сховище (store)');
@@ -847,7 +981,121 @@ var LinesCore = (function () {
         if (!admin && META_BY_KEY[k] && META_BY_KEY[k].admin) continue;
         o[k] = cloneVal(S[k]);
       }
+      // планшетам досить знати, що персонал береться з довідника (адресу довідника бачить лише керівник)
+      o.staff_ref = refMode();
       return o;
+    }
+    /* запис значень налаштувань (уже у вигляді тексту клітинок) без перевірки: наявні ключі — оновити, нові — додати */
+    function writeSettings(cells) {
+      var existing = {}, ins = [], ups = [];
+      (store.all('settings') || []).forEach(function (r) { existing[norm('settings', r).key] = 1; });
+      for (var key in cells) {
+        if (!has(cells, key)) continue;
+        if (has(existing, key)) ups.push({ key: key, value: cells[key] });
+        else ins.push({ key: key, value: cells[key], note: META_BY_KEY[key] ? META_BY_KEY[key].note : '' });
+      }
+      insertRows('settings', ins);
+      patchRows('settings', ups);
+    }
+
+    /* ---------- персонал: режим, права, PIN, токени входу ---------- */
+    /* режим довідника: задано staff_source — людей, ролі й PIN веде довідник підприємства (рядки source = ref);
+       інакше — ручний режим (рядки source = manual). Рядки «чужого» режиму ніде не діють, але й не змінюються */
+    function refMode() { return !isBlank(settings().staff_source); }
+    function ofMode(s) { return refMode() ? s.source === 'ref' : s.source !== 'ref'; }
+    function staffNow() { return tbl('staff').filter(ofMode); }
+    function person(id) { var s = find('staff', id); return s && ofMode(s) ? s : null; }
+    function activePerson(id) { var s = person(id); return s && s.active ? s : null; }
+    function staffName(id) { var s = find('staff', id); return s ? s.name : ''; }
+    /* список ролей із налаштувань (roles_use / roles_admin / roles_notify) → {роль або id посади: 1} */
+    function roleSet(key) {
+      var c = cache.rs || (cache.rs = {});
+      if (!c[key]) {
+        var o = {};
+        listTokens(settings()[key]).forEach(function (t) { o[t] = 1; });
+        c[key] = o;
+      }
+      return c[key];
+    }
+    /* чи є серед ролей людини (або в її посаді) щось зі списку налаштувань */
+    function inRoles(s, key) {
+      var set = roleSet(key), r = roleTokens(s.roles), p = toStr(s.pos_id).toLowerCase();
+      for (var i = 0; i < r.length; i++) if (has(set, r[i])) return true;
+      return !!p && has(set, p);
+    }
+    /* права: use — працювати на планшетах ліній; admin — «Керівництво» (особистий вхід із PIN).
+       З довідника — за ролями / посадою, вручну — усі працюють, керує роль «Керівник» */
+    function caps(s) {
+      if (s.source === 'ref') return { use: inRoles(s, 'roles_use'), admin: inRoles(s, 'roles_admin') };
+      return { use: true, admin: s.role === 'manager' };
+    }
+    function hasPin(s) { return s.source === 'ref' ? !!s.pin_hash : !!s.pin; }
+    /* ключований хеш PIN (у таблиці — лише він; сам PIN довідника ніде не зберігається) */
+    function pinMac(id, pin) { return hmac(env.secret, 'pin|' + id + '|' + pin); }
+    function pinOk(s, pin) {
+      if (s.source === 'ref') return PIN_RE.test(pin) && safeEq(pinMac(s.id, pin), s.pin_hash);
+      return safeEq(pin, s.pin);
+    }
+    /* токен входу: t1|<id>|<видано, с>|<діє до, с>|<pin|none>|<підпис>; видає лише login */
+    function signToken(id, iat, exp, level) {
+      var body = 't1|' + encodeURIComponent(id) + '|' + iat + '|' + exp + '|' + level;
+      return body + '|' + hmac(env.secret, 'op|' + body).slice(0, 40);
+    }
+    /* → {staff_id, iat, exp, level} або null (не токен / чужий підпис); строк дії тут не перевіряється */
+    function verifyToken(tok) {
+      if (typeof tok !== 'string' || tok.length < 50 || tok.length > 600) return null;
+      var a = tok.split('|');
+      if (a.length !== 6 || a[0] !== 't1' || !/^\d{1,12}$/.test(a[2]) || !/^\d{1,12}$/.test(a[3]) ||
+          (a[4] !== 'pin' && a[4] !== 'none') || !/^[0-9a-f]{40}$/.test(a[5])) return null;
+      if (!safeEq(a[5], hmac(env.secret, 'op|' + a.slice(0, 5).join('|')).slice(0, 40))) return null;
+      var id = '';
+      try { id = decodeURIComponent(a[1]); } catch (e) { return null; }
+      return id ? { staff_id: id, iat: +a[2], exp: +a[3], level: a[4] } : null;
+    }
+    /* хто діє за токеном запиту (req.op_token): активний працівник чинного режиму з чинним токеном, або null.
+       admin — права керівника: потрібна роль І вхід саме з PIN; без секрету хоста (типовий відомий усім,
+       токен можна підробити) токен прав керівника не дає — лишається аварійний PIN власника */
+    function actorOf(req) {
+      var tok = verifyToken(req && req.op_token);
+      if (!tok || tok.exp * 1000 < nowD().getTime()) return null;
+      var s = activePerson(tok.staff_id);
+      if (!s) return null;
+      var c = caps(s);
+      return { staff_id: s.id, name: s.name, level: tok.level, use: c.use, admin: c.admin && tok.level === 'pin' && env.ownSecret };
+    }
+    /* як підтверджено особу автора запису (стовпець auth); ts — час запису, а не надходження (офлайн-черга):
+       pin / none — чинний токен цієї людини (вхід із PIN / без PIN); unknown — людини немає серед активних;
+       offline — планшет не мав зв'язку, PIN не перевірено; unverified — токена немає або він не діяв на час запису.
+       Запис через це ніколи не відхиляється */
+    function authOf(p, ts) {
+      var sid = toStr(p.staff_id), tok = sid ? verifyToken(p.op_token) : null, t = ts.getTime() / 1000;
+      if (tok && tok.staff_id === sid && t >= tok.iat - 600 && t <= tok.exp) return tok.level;
+      if (!sid || !activePerson(sid)) return 'unknown';
+      return toStr(p.auth_hint) === 'offline' ? 'offline' : 'unverified';
+    }
+    function publicStaff(s, admin) {
+      var c = caps(s);
+      var o = { id: s.id, name: s.name, short_name: s.short_name, position: s.position, department: s.department, role: s.role,
+        line_ids: s.line_ids.slice(), has_pin: hasPin(s), can_use: c.use, can_admin: c.admin, active: s.active, sort: s.sort };
+      if (admin) { o.email = s.email; o.roles = s.roles; o.source = s.source || 'manual'; o.synced = s.synced; }
+      return o;
+    }
+    /* вхід працівника: PIN перевіряє сервер; відповідь — токен на operator_session_hours */
+    function login(p) {
+      p = p || {};
+      var S = settings(), now = nowD(), s = activePerson(p.staff_id);
+      if (!s) throw notFound('Вас немає в списку персоналу — оновіть дані на планшеті або зверніться до керівника');
+      var c = caps(s);
+      if (!c.use && !c.admin) throw AppError('NO_ACCESS');
+      var pin = isBlank(p.pin) ? '' : toStr(p.pin), level = 'none';
+      if (hasPin(s)) {
+        // PIN не питають лише за політики off; але введений PIN перевіряється завжди (вхід керівника)
+        if (pin) { if (!pinOk(s, pin)) throw AppError('BAD_PIN'); level = 'pin'; }
+        else if (S.pin_policy !== 'off') throw AppError('PIN_REQUIRED');
+      } else if (S.pin_policy === 'required') throw AppError('PIN_NOT_SET');
+      var iat = Math.floor(now.getTime() / 1000), exp = iat + Math.round(S.operator_session_hours * 3600);
+      return { ok: true, token: signToken(s.id, iat, exp, level), exp: new Date(exp * 1000), level: level,
+        staff: publicStaff(s, false), caps: c, admin: c.admin && level === 'pin' && env.ownSecret };
     }
 
     /* ---------- доступ до сховища ---------- */
@@ -869,7 +1117,7 @@ var LinesCore = (function () {
             seen[n.id] = 1;
           }
           // PIN не з 4–8 цифр (напр. 427 — клітинка втратила текстовий формат і провідний нуль): увійти з ним не вийде
-          if (t === 'staff' && n.pin && !PIN_RE.test(n.pin)) issues.push({ table: t, sheet: sc.sheet, id: n.id, name: n.name, problem: 'bad_pin' });
+          if (t === 'staff' && n.pin && n.source !== 'ref' && !PIN_RE.test(n.pin)) issues.push({ table: t, sheet: sc.sheet, id: n.id, name: n.name, problem: 'bad_pin' });
           // пункт без «Коли» (порожньо або невідоме значення) не потрапить у жоден чек-лист
           if (t === 'items' && n.active && !n.occasions.length) issues.push({ table: t, sheet: sc.sheet, id: n.id, name: n.text, problem: 'no_occasion' });
           out.push(n);
@@ -880,8 +1128,13 @@ var LinesCore = (function () {
       return c[t];
     }
     function configIssues() {
-      var out = [];
-      Object.keys(EDITABLE).forEach(function (t) { tbl(t); out = out.concat((cache.issues && cache.issues[t]) || []); });
+      var out = [], ref = refMode();
+      Object.keys(EDITABLE).forEach(function (t) {
+        // персонал із довідника заповнює importStaff: зауваження до ручних рядків аркуша тоді не показуємо
+        if (t === 'staff' && ref) return;
+        tbl(t);
+        out = out.concat((cache.issues && cache.issues[t]) || []);
+      });
       return out;
     }
     function find(t, id) {
@@ -905,7 +1158,7 @@ var LinesCore = (function () {
     }
     function touched(t) {
       cache.dc = null;
-      if (t === 'settings') { cache.S = null; cache.K = null; }
+      if (t === 'settings') { cache.S = null; cache.K = null; cache.rs = null; }
     }
     function insertRows(t, objs) {
       if (!objs || !objs.length) return;
@@ -1777,7 +2030,12 @@ var LinesCore = (function () {
           wbt[w.work_type] = (wbt[w.work_type] || 0) + 1;
         });
         var ch = { n: 0, ok: 0, remarks: 0, fail: 0, oor: 0, na: 0 };
+        // підтвердження особи: записи (події, чек-листи, роботи) за рівнями; старі записи без позначки не рахуються
+        var au = emptyAuth(), seeAuth = function (r) { var x = r.ts.getTime(); if (x >= A && x < Bw && has(au, r.auth)) au[r.auth]++; };
+        evs.forEach(seeAuth);
+        (data.workBy[l.id] || []).forEach(seeAuth);
         (data.checkBy[l.id] || []).forEach(function (c) {
+          seeAuth(c);
           var x = c.ts.getTime();
           if (x < A || x >= Bw) return;
           ch.n++;
@@ -1789,9 +2047,27 @@ var LinesCore = (function () {
         for (var k in hours) if (has(hours, k)) total += hours[k];
         res[l.id] = { hours: hours, total_h: r4(total), starts: starts, stops_by_reason: roundMap(stops), repairs: repairs,
           repair_h: hours.repair, works_by_type: wbt, checks: ch.n, checks_ok: ch.ok, checks_remarks: ch.remarks,
-          checks_fail: ch.fail, out_of_range: ch.oor, checks_na: ch.na };
+          checks_fail: ch.fail, out_of_range: ch.oor, checks_na: ch.na, auth: au };
       });
       return res;
+    }
+    function emptyAuth() { var o = {}; for (var k in LABELS.auth) o[k] = 0; return o; }
+    /* записи, де особу автора не підтверджено (офлайн / без токена / людини немає в списку), — найновіші спершу.
+       Для роботи підтвердження стосується того, хто записав (staff_id), а не виконавця */
+    var WEAK_AUTH = { offline: 1, unverified: 1, unknown: 1 };
+    function weakAuth(from, to, lineIds, data, limit) {
+      var A = toMs(from), B = toMs(to), ok = {}, out = [];
+      lineIds.forEach(function (id) { ok[id] = 1; });
+      var see = function (kind, r, who) {
+        var x = r.ts.getTime();
+        if (x < A || x > B || !has(ok, r.line_id) || !has(WEAK_AUTH, r.auth)) return;
+        out.push({ ts: r.ts, line_id: r.line_id, kind: kind, id: r.id, operator: who, staff_id: r.staff_id, auth: r.auth });
+      };
+      data.evs.forEach(function (e) { see('events', e, e.operator); });
+      data.checks.forEach(function (c) { see('checks', c, c.operator); });
+      data.works.forEach(function (w) { see('works', w, staffName(w.staff_id) || w.performer); });
+      out.sort(descTs);
+      return limit ? out.slice(0, limit) : out;
     }
     function dailyData(keys, lines, data, now) {
       var K = kit(), res = {};
@@ -1857,11 +2133,6 @@ var LinesCore = (function () {
       SCHEMA.lines.cols.forEach(function (c) { if (c.service) delete o[c.k]; });
       return o;
     }
-    function publicStaff(s, admin) {
-      var o = { id: s.id, name: s.name, role: s.role, line_ids: s.line_ids.slice(), pin_hash: pinHash(s.id, s.pin), active: s.active, sort: s.sort };
-      if (admin) { o.email = s.email; o.has_pin = !!s.pin; }
-      return o;
-    }
     function publicRule(r, admin) { var o = copy(r); if (!admin) delete o.notify; return o; }
     function adminView(t, o) {
       if (t === 'staff') return publicStaff(o, true);
@@ -1891,7 +2162,13 @@ var LinesCore = (function () {
         items: tbl('items').filter(keep).sort(bySort).map(copy),
         meters: tbl('meters').filter(keep).sort(bySort).map(function (m) { return meterView(m, dc); }),
         rules: tbl('rules').filter(keep).sort(bySort).map(function (r) { return publicRule(r, admin); }),
-        staff: tbl('staff').filter(function (s) { return admin || s.active; }).sort(bySort).map(function (s) { return publicStaff(s, admin); }),
+        // планшетам — активні люди чинного режиму, які мають доступ; керівнику — усі рядки режиму. Без PIN і хешів
+        staff: staffNow().filter(function (s) {
+          if (admin) return true;
+          if (!s.active) return false;
+          var c = caps(s);
+          return c.use || c.admin;
+        }).sort(bySort).map(function (s) { return publicStaff(s, admin); }),
         status: status,
         due: dueList(now),
         avg_h: copy(dc.avgH),
@@ -1961,6 +2238,18 @@ var LinesCore = (function () {
       var wt = isBlank(p.work_type) ? '' : toEnum('work_type', p.work_type);
       if (!isBlank(p.work_type) && !wt) throw bad('Невідомий вид роботи: ' + toStr(p.work_type));
       var includeVoid = !(p.include_void === false || p.include_void === 'false' || p.include_void === 0);
+      // auth: рівні підтвердження особи через кому (pin, none, offline, unverified, unknown) або weak — усі «слабкі»
+      var auths = null;
+      if (!isBlank(p.auth)) {
+        auths = {};
+        (Array.isArray(p.auth) ? p.auth : String(p.auth).split(/[,;\s]+/)).forEach(function (x) {
+          var a = toStr(x).toLowerCase();
+          if (!a) return;
+          if (a === 'weak') { for (var w in WEAK_AUTH) auths[w] = 1; return; }
+          if (!has(LABELS.auth, a)) throw bad('Невідомий рівень підтвердження особи: ' + a.slice(0, 40));
+          auths[a] = 1;
+        });
+      }
       var res = { ok: true, from: from, to: to, events: [], checks: [], works: [], readings: [],
         truncated: { events: false, checks: false, works: false, readings: false } };
       types.forEach(function (t) {
@@ -1971,6 +2260,7 @@ var LinesCore = (function () {
           if (lineId && r.line_id !== lineId) return false;
           if (unitId && (t === 'events' || t === 'checks' || r.unit_id !== unitId)) return false;
           if (wt && t === 'works' && r.work_type !== wt) return false;
+          if (auths && !has(auths, r.auth)) return false;
           if (q && histText(t, r).toLowerCase().indexOf(q) < 0) return false;
           return true;
         }).sort(descTs);
@@ -2008,6 +2298,7 @@ var LinesCore = (function () {
         daily: dailyData(keys, lines, data, now),
         // межа минулого періоду виключна (issuesData бере ts ≤ to)
         issues: issuesData(from, live ? end : new Date(end.getTime() - 1), ids, data, 30),
+        auth_weak: weakAuth(from, live ? end : new Date(end.getTime() - 1), ids, data, 30),
         due: dueList(now),
         status: status
       };
@@ -2205,7 +2496,9 @@ var LinesCore = (function () {
       var res = recomputeSeq(line, anchor, list.slice(p), anchor ? ranBefore(list, p - 1) : false);
       refreshSnaps(line.id, Math.min(dup.ts.getTime(), res.from), null, null, list);
     }
-    function addEvent(p, ctx) {
+    function addEvent(p, ctx) { return addEventI(p, ctx); }
+    /* auth — успадковане підтвердження особи (подія чек-листа); не задано — визначається за запитом */
+    function addEventI(p, ctx, auth) {
       p = p || {}; ctx = ctx || {};
       var S = settings(), now = nowD();
       var line = find('lines', p.line_id);
@@ -2223,7 +2516,7 @@ var LinesCore = (function () {
       assign(ev, {
         id: id, ts: ts, line_id: line.id, state: state, reason: txt(p.reason, 300), product: txt(p.product, 200),
         operator: txt(p.operator, 120), staff_id: refId(p.staff_id), note: txt(p.note, 2000), ref_id: refId(p.ref_id),
-        device: dev(ctx, p), created: now, 'void': false
+        device: dev(ctx, p), created: now, auth: auth === undefined ? authOf(p, ts) : auth, 'void': false
       });
       var fast = !line.cur_since || ts.getTime() >= line.cur_since.getTime();
       var prev = null, anchor = null, after = [], list = null, idx = -1, ran = false, oldFn = null;
@@ -2413,7 +2706,7 @@ var LinesCore = (function () {
           staff_id: refId(p.staff_id), product: txt(p.product, 200),
           result: missing > 0 || crit ? 'fail' : (failed + oor > 0 ? 'remarks' : 'ok'),
           total: items.length, failed: failed, out_of_range: oor, missing: missing, na: na, comment: txt(p.comment, 2000),
-          device: dev(ctx, p), created: now, 'void': false
+          device: dev(ctx, p), created: now, auth: authOf(p, ts), 'void': false
         });
         insertRows('checks', [chk]);
         insertRows('answers', rows);
@@ -2421,19 +2714,20 @@ var LinesCore = (function () {
         res = { ok: true, check: chk };
         if (chk.result !== 'ok' && S.instant_checklist) res._notify = [noticeChecklist(line, chk, rows)];
       }
+      // показники й подія чек-листа — той самий автор: успадковують підтвердження особи збереженого чек-листа
       var check = res.check;
       if (rds.length) {
         res.readings = rds.map(function (r) {
           return addReadingI({ id: r.id, ts: check.ts, meter_id: r.meter_id, value: r.value, mode: r.mode, reset: r.reset,
-            operator: check.operator, event_id: teId, note: r.note }, ctx, MAX_BACKDATE_WORK).reading;
+            operator: check.operator, staff_id: check.staff_id, event_id: teId, note: r.note }, ctx, MAX_BACKDATE_WORK, check.auth).reading;
         });
       }
       if (skipped.length) res.readings_skipped = skipped;
       if (te) {
-        var er = addEvent({ id: teId, ts: isBlank(te.ts) ? check.ts : te.ts, line_id: line.id, state: teState,
+        var er = addEventI({ id: teId, ts: isBlank(te.ts) ? check.ts : te.ts, line_id: line.id, state: teState,
           reason: te.reason, product: isBlank(te.product) ? check.product : te.product, operator: check.operator,
           staff_id: check.staff_id, note: te.note, ref_id: check.id,
-          forced: isTrue(p.forced) && check.result !== 'ok' }, ctx);
+          forced: isTrue(p.forced) && check.result !== 'ok' }, ctx, check.auth);
         res.event = er.event;
         res.status = er.status;
         if (er._notify) res._notify = (res._notify || []).concat(er._notify);
@@ -2482,7 +2776,7 @@ var LinesCore = (function () {
         if (!dup.void) {
           if (meter && mv !== null) {
             rd.reading = addReadingI({ id: id + '-m', ts: dup.ts, meter_id: meter.id, value: mv, mode: 'abs', reset: mreset, operator: dup.performer,
-              note: 'Показник під час роботи «' + dup.title + '»' }, ctx, MAX_BACKDATE_WORK).reading;
+              staff_id: dup.staff_id, note: 'Показник під час роботи «' + dup.title + '»' }, ctx, MAX_BACKDATE_WORK, dup.auth).reading;
           }
           var rl = rule ? find('rules', rule.id) : null;
           if (rl && dup.rule_id === rl.id && dup.status === 'done' && rl.last_work_id !== dup.id &&
@@ -2501,19 +2795,23 @@ var LinesCore = (function () {
       var dur = toNum(p.duration_min), down = toNum(p.downtime_min);
       if (dur === null && started) dur = Math.round((ts.getTime() - started.getTime()) / MIN);
       if ((dur !== null && dur < 0) || (down !== null && down < 0)) throw bad('Тривалість не може бути відʼємною');
+      // виконавець — людина зі списку персоналу (performer_id); ID, якого в списку немає, не зберігається,
+      // але запис приймається: дані з цеху через плутанину з людьми не губимо
+      var perf = isBlank(p.performer_id) ? null : person(p.performer_id);
       var w = assign(blank('works'), {
         id: id, ts: ts, started: started, line_id: line.id, unit_id: unitId, work_type: wt, rule_id: rule ? rule.id : '',
         title: txt(p.title, 300) || (rule ? rule.title : label('work_type', wt)), description: txt(p.description, 4000),
         cause: txt(p.cause, 1000), parts: txt(p.parts, 1000), params: txt(p.params, 2000), product: txt(p.product, 200),
-        performer: txt(p.performer, 120), staff_id: refId(p.staff_id), duration_min: dur, downtime_min: down,
+        performer: txt(p.performer, 120) || (perf ? perf.name : ''), performer_id: perf ? perf.id : '',
+        staff_id: refId(p.staff_id), duration_min: dur, downtime_min: down,
         hours_at: cumAt(line, ts), meter_at: meter ? (mv !== null ? mv : meterValueAt(meter, ts)) : mv,
-        status: status, device: dev(ctx, p), created: now, 'void': false
+        status: status, device: dev(ctx, p), created: now, auth: authOf(p, ts), 'void': false
       });
       insertRows('works', [w]);
       var res = { ok: true, work: w };
       if (meter && mv !== null) {
         res.reading = addReadingI({ id: id + '-m', ts: ts, meter_id: meter.id, value: mv, mode: 'abs', reset: mreset, operator: w.performer,
-          note: 'Показник під час роботи «' + w.title + '»' }, ctx, MAX_BACKDATE_WORK).reading;
+          staff_id: w.staff_id, note: 'Показник під час роботи «' + w.title + '»' }, ctx, MAX_BACKDATE_WORK, w.auth).reading;
       }
       if (rule && status === 'done' && (!rule.last_date || ts.getTime() >= rule.last_date.getTime())) {
         patchRows('rules', [{ id: rule.id, last_date: ts, last_hours: w.hours_at, last_meter: w.meter_at, last_work_id: id }]);
@@ -2535,7 +2833,8 @@ var LinesCore = (function () {
         '. Перевірте число; якщо лічильник замінили або скинули — позначте «Лічильник скинуто / замінено».';
     }
     function addReading(p, ctx) { return addReadingI(p, ctx, MAX_BACKDATE); }
-    function addReadingI(p, ctx, maxBack) {
+    /* auth — успадковане підтвердження особи (показник чек-листа / роботи); не задано — визначається за запитом */
+    function addReadingI(p, ctx, maxBack, auth) {
       p = p || {}; ctx = ctx || {};
       var now = nowD();
       var m = find('meters', p.meter_id);
@@ -2565,8 +2864,8 @@ var LinesCore = (function () {
       }
       var r = assign(blank('readings'), {
         id: id, ts: ts, meter_id: m.id, line_id: m.line_id, unit_id: m.unit_id, value: v, mode: mode,
-        operator: txt(p.operator, 120), event_id: refId(p.event_id), note: txt(p.note, 1000), reset: reset, device: dev(ctx, p),
-        created: now, 'void': false
+        operator: txt(p.operator, 120), staff_id: refId(p.staff_id), event_id: refId(p.event_id), note: txt(p.note, 1000),
+        reset: reset, device: dev(ctx, p), created: now, auth: auth === undefined ? authOf(p, ts) : auth, 'void': false
       });
       insertRows('readings', [r]);
       if (reset && (!m.reset_ts || ts.getTime() > m.reset_ts.getTime())) patchRows('meters', [{ id: m.id, reset_ts: ts }]);
@@ -2759,6 +3058,10 @@ var LinesCore = (function () {
       var id = toStr(row.id);
       // новий ID — лише латиниця / цифри / _ . : - ; рядок, доданий у таблиці з іншим ID (напр. «Лінія 4»), редагується як є
       var existing = id ? find(t, id) : null;
+      if (t === 'staff') {
+        if (refMode()) return saveRefStaff(existing, row);
+        if (existing && existing.source === 'ref') throw bad(MSG_REF_ROW);
+      }
       if (id && !existing && !ID_RE.test(id)) throw bad('Некоректний ID: ' + id.slice(0, 40) + ' (лише латинські літери, цифри, _ . : -)');
       if (t === 'units') { initSheetUnits(); existing = id ? find(t, id) : null; }   // рядок із таблиці без відліку — спершу фіксуємо відлік
       var inp = {};
@@ -2808,9 +3111,31 @@ var LinesCore = (function () {
       if (existing) {
         var patch = { id: o.id }, changed = false;
         for (var k in o) if (has(o, k) && k !== 'id' && !sameVal(o[k], existing[k])) { patch[k] = o[k]; changed = true; }
+        // рядок зі старого аркуша: роль досі читалася з тексту посади — змінюючи посаду, роль записуємо явно
+        if (t === 'staff' && has(patch, 'position')) patch.role = o.role;
         if (changed) patchRows(t, [patch]);
       } else insertRows(t, [o]);
       return { ok: true, row: adminView(t, find(t, o.id) || o), created: !existing };
+    }
+    /* персонал у режимі довідника: людей додає, змінює й вимикає лише синхронізація (importStaff);
+       у застосунку для рядка з довідника змінюються тільки «Лінії» (і порядок — до наступної синхронізації) */
+    var MSG_REF_LIST = 'Список людей ведеться в довіднику персоналу';
+    var MSG_REF_ROW = 'Цей запис створено з довідника персоналу — без підключеного довідника він не використовується';
+    function saveRefStaff(existing, row) {
+      if (!existing || existing.source !== 'ref') throw bad(MSG_REF_LIST);
+      var patch = { id: existing.id }, changed = false;
+      if (has(row, 'line_ids')) {
+        var ids = toIds(row.line_ids);
+        ids.forEach(function (x) { if (!find('lines', x)) throw bad('Лінію не знайдено: ' + x); });
+        if (!sameVal(ids, existing.line_ids)) { patch.line_ids = ids; changed = true; }
+      }
+      if (has(row, 'sort') && !isBlank(row.sort)) {
+        var n = toNum(row.sort);
+        if (n === null) throw bad('Поле «' + COLS.staff.sort.t + '» має бути числом');
+        if (n !== existing.sort) { patch.sort = n; changed = true; }
+      }
+      if (changed) patchRows('staff', [patch]);
+      return { ok: true, row: adminView('staff', find('staff', existing.id) || existing), created: false };
     }
     function removeRow(p) {
       p = p || {};
@@ -2818,11 +3143,12 @@ var LinesCore = (function () {
       if (!EDITABLE[t]) throw bad('Цю таблицю не можна редагувати: ' + t);
       var r = find(t, p.id);
       if (!r) throw notFound('Запис не знайдено: ' + toStr(p.id));
+      if (t === 'staff' && (refMode() || r.source === 'ref')) throw bad(refMode() ? MSG_REF_LIST : MSG_REF_ROW);
       if (r.active) patchRows(t, [{ id: r.id, active: false }]);
       return { ok: true, table: t, id: r.id };
     }
-    function voidRow(p) {
-      p = p || {};
+    function voidRow(p, ctx) {
+      p = p || {}; ctx = ctx || {};
       var t = toStr(p.table);
       if (['events', 'checks', 'works', 'readings'].indexOf(t) < 0) throw bad('Анулювати можна лише записи журналів');
       var id = toStr(p.id);
@@ -2831,13 +3157,15 @@ var LinesCore = (function () {
       var row = locateLog(t, id, asDate(p.ts));
       if (!row) throw notFound('Запис не знайдено: ' + id);
       var already = !!row.void, note = txt(p.note, 500);
+      // хто анулював: керівник, що увійшов особисто, — на імʼя; інакше дію дозволив аварійний PIN власника
+      var by = ctx.actor && ctx.actor.admin ? txt(ctx.actor.name, 120) : 'PIN власника';
       var vLine = t === 'events' ? find('lines', row.line_id) : null, win = null, oldFn = null;
       if (vLine) {
         // події лінії у вікні перед записом; мотогодини до анулювання — для зсуву відліків агрегатів / регламентів
         win = lineEvents(vLine.id, new Date(row.ts.getTime() - ORDER_WINDOW));
         if (!already) oldFn = cumFnOf(win, lineCurSnap(vLine));
       }
-      if (!already) patchRows(t, [{ id: id, 'void': true, void_note: note }]);
+      if (!already) patchRows(t, [{ id: id, 'void': true, void_note: note, void_by: by }]);
       if (t === 'events') {
         if (vLine) recomputeFromI(vLine, row.ts, oldFn, win.filter(function (e) { return e.id !== id; }));
       } else if (t === 'checks') {
@@ -2849,13 +3177,13 @@ var LinesCore = (function () {
       } else if (t === 'works') {
         var lr = isRecent(row.ts) ? null : logBy('readings', 'id', id + '-m');
         var linked = lr ? (lr[lr.length - 1] || null) : findLog('readings', id + '-m', row.ts);
-        if (linked && !linked.void) patchRows('readings', [{ id: linked.id, 'void': true, void_note: note || 'Анульовано разом із роботою' }]);
+        if (linked && !linked.void) patchRows('readings', [{ id: linked.id, 'void': true, void_note: note || 'Анульовано разом із роботою', void_by: by }]);
         if (row.rule_id && find('rules', row.rule_id)) recomputeRuleI(row.rule_id);
         if (linked && find('meters', linked.meter_id)) recomputeMeterI(linked.meter_id);
       } else if (t === 'readings') {
         if (find('meters', row.meter_id)) recomputeMeterI(row.meter_id);
       }
-      return { ok: true, table: t, id: id, already: already };
+      return { ok: true, table: t, id: id, already: already, void_by: already ? row.void_by : by };
     }
     function validateSetting(meta, v) {
       switch (meta.type) {
@@ -2883,24 +3211,32 @@ var LinesCore = (function () {
           if (!resolveTz(env, tz)) throw bad('Невідомий часовий пояс: ' + tz);
           return tz;
         }
+        case 'tokens': {
+          if (isDash(v)) return '-';
+          var tk = roleTokens(v), wrongT = tk.filter(function (x) { return !LIST_RE.test(x); });
+          if (wrongT.length) throw bad('Параметр «' + meta.key + '»: «' + wrongT[0].slice(0, 40) + '» не схоже на роль чи ID посади (напр. line.use або POS-010)');
+          return tk.join(' ');
+        }
+        case 'sheet': {
+          var adr = txt(v, 500);
+          if (adr && !sheetId(adr)) throw bad('Вкажіть посилання на Google-таблицю довідника або її ID');
+          return adr;
+        }
         default: return txt(v, 2000);
       }
     }
     function settingsSave(p) {
       var vals = p && p.values;
       if (!vals || typeof vals !== 'object' || Array.isArray(vals)) throw bad('Очікується обʼєкт values');
-      var existing = {}, ins = [], ups = [], key;
-      (store.all('settings') || []).forEach(function (r) { existing[norm('settings', r).key] = 1; });
+      var cells = {}, key;
       for (key in vals) {
         if (!has(vals, key)) continue;
         var meta = META_BY_KEY[key];
         if (!meta) throw bad('Невідомий параметр: ' + key);
-        var cell = settingCell(meta, validateSetting(meta, vals[key]));
-        if (has(existing, key)) ups.push({ key: key, value: cell });
-        else ins.push({ key: key, value: cell, note: meta.note });
+        if (meta.service) throw bad('Параметр «' + key + '» заповнюється автоматично');
+        cells[key] = settingCell(meta, validateSetting(meta, vals[key]));
       }
-      insertRows('settings', ins);
-      patchRows('settings', ups);
+      writeSettings(cells);
       return { ok: true, settings: publicSettings(true) };
     }
     function settingsRows(values) {
@@ -2908,6 +3244,209 @@ var LinesCore = (function () {
         var v = values && has(values, m.key) ? values[m.key] : m.def;
         return { key: m.key, value: settingCell(m, v), note: m.note };
       });
+    }
+
+    /* ---------- персонал із довідника підприємства (importStaff) ---------- */
+    /* заголовки аркушів довідника (нижній регістр, одинарні пробіли); перший варіант — основна назва.
+       Решту стовпців довідника (телефони, дати, паролі …) ядро не читає взагалі */
+    var EMP_HEAD = { emp_id: ['emp_id'], name: ['піб повне', 'піб', 'піб (працівника)'], status: ['статус'],
+      short_name: ['піб короткий'], pos_id: ['pos_id'], position: ['посада'], department: ['підрозділ'],
+      email: ['email', 'e-mail'], pin: ['pin'], roles_add: ['ролі додатково'], roles_del: ['ролі відібрані'] };
+    var POS_HEAD = { pos_id: ['pos_id'], name: ['назва посади', 'посада'], department: ['підрозділ'], roles: ['ролі типові'] };
+    var ACTIVE_RE = /^(active|активн.*|працює|так|true|1)$/;
+    /* роль в обліку для показу — за текстом посади (у режимі довідника прав вона не дає) */
+    var ROLE_BY_POS = [['manager', /майстер|інженер|начальник|керівник|директор|технолог/], ['mechanic', /механік|слюсар/],
+      ['electrician', /електрик/], ['setter', /налагоджувальник|наладчик/], ['qa', /якост|лаборант/]];
+    function roleByPosition(position, admin) {
+      if (admin) return 'manager';
+      var s = toStr(position).toLowerCase();
+      for (var i = 0; i < ROLE_BY_POS.length; i++) if (ROLE_BY_POS[i][1].test(s)) return ROLE_BY_POS[i][0];
+      return 'operator';
+    }
+    function headKey(v) { return String(v === null || v === undefined ? '' : v).toLowerCase().replace(/\s+/g, ' ').trim(); }
+    /* клітинка довідника (текст, число, дата) → текст без зайвих пробілів */
+    function cellStr(v) {
+      if (v === null || v === undefined) return '';
+      if (isDate(v)) return isNaN(v.getTime()) ? '' : v.toISOString();
+      if (typeof v === 'number') return isFinite(v) ? String(v) : '';
+      return String(v).replace(/\s+/g, ' ').trim();
+    }
+    /* PIN із клітинки довідника: 4–8 цифр (число — як є) → рядок; порожньо → ''; будь-що інше → null */
+    function refPin(v) {
+      if (v === null || v === undefined || v === '') return '';
+      var s = typeof v === 'number' && isFinite(v) ? String(v) : (typeof v === 'string' ? v.replace(/^\s*'\s*/, '').trim() : null);
+      if (s === '') return '';
+      return s !== null && PIN_RE.test(s) ? s : null;
+    }
+    /* аркуш довідника (масив рядків) → {cols: {поле: індекс стовпця або -1}, rows: рядки даних, first: номер першого
+       з них на аркуші}. Рядок заголовків — перший із п'яти верхніх, де є стовпець key */
+    function refSheet(rows, heads, key, need, sheet) {
+      if (!Array.isArray(rows)) throw bad('Довідник: немає даних аркуша «' + sheet + '»');
+      var at = -1, idx = null;
+      for (var r = 0; r < rows.length && r < 5 && at < 0; r++) {
+        if (!Array.isArray(rows[r])) continue;
+        var m = {};
+        for (var c = 0; c < rows[r].length; c++) { var k = headKey(rows[r][c]); if (k && !has(m, k)) m[k] = c; }
+        if (has(m, key)) { at = r; idx = m; }
+      }
+      if (at < 0) throw bad('Довідник, аркуш «' + sheet + '»: у перших пʼяти рядках немає заголовка «' + key + '»');
+      var cols = {};
+      for (var f in heads) {
+        if (!has(heads, f)) continue;
+        cols[f] = -1;
+        for (var a = 0; a < heads[f].length && cols[f] < 0; a++) if (has(idx, heads[f][a])) cols[f] = idx[heads[f][a]];
+      }
+      need.forEach(function (x) { if (cols[x] < 0) throw bad('Довідник, аркуш «' + sheet + '»: немає стовпця «' + heads[x][0] + '»'); });
+      return { cols: cols, rows: rows.slice(at + 1), first: at + 2 };
+    }
+    /* Синхронізація аркуша «Персонал» з довідником: ref = {employees, positions} — значення двох аркушів довідника
+       (хост читає їх сам і викликає під своїм блокуванням). З довідника беруться лише: emp_id, ПІБ, посада, підрозділ,
+       статус, email, ролі та PIN — і PIN одразу стає ключованим хешем (сам він не зберігається й нікуди не потрапляє).
+       Помилка довідника (немає стовпця, жодного активного) — BAD_REQUEST, «Персонал» не змінюється.
+       opts.force — прийняти довідник без жодного активного працівника */
+    function importStaff(ref, opts) {
+      try { return importStaffI(ref, opts || {}); } catch (e) {
+        if (e && e.isAppError && e.code === 'BAD_REQUEST') { try { staffSyncFailed(e.message); } catch (x) { /* головне — сама помилка */ } }
+        throw e;
+      }
+    }
+    function importStaffI(ref, opts) {
+      var now = nowD(), S = settings(), K = kit();
+      if (!ref || typeof ref !== 'object') throw bad('Довідник персоналу: немає даних');
+      var E = refSheet(ref.employees, EMP_HEAD, 'emp_id', ['emp_id', 'name', 'status'], S.staff_ref_employees);
+      var P = refSheet(ref.positions, POS_HEAD, 'pos_id', ['pos_id'], S.staff_ref_positions);
+      var issues = [];
+      var cellOf = function (T, row, f) { var c = T.cols[f]; return c >= 0 && c < row.length ? row[c] : ''; };
+      var note1 = function (list, id, name, problem, text) { list.push({ emp_id: id, name: name, problem: problem, text: text }); };
+      var okRoles = function (v, list, id, name, where) {
+        var out = [], wrong = [];
+        roleTokens(cellStr(v)).forEach(function (t) { if (ROLE_RE.test(t)) out.push(t); else wrong.push(t); });
+        if (wrong.length) note1(list, id, name, 'bad_role', 'Не схоже на роль: «' + wrong.join('», «').slice(0, 120) + '» (' + where + ') — пропущено');
+        return out;
+      };
+      // посади: порядок у довіднику, назва, підрозділ, типові ролі
+      var pos = {}, posN = 0;
+      P.rows.forEach(function (row, i) {
+        if (!Array.isArray(row)) return;
+        var pid = cellStr(cellOf(P, row, 'pos_id'));
+        if (!pid) return;
+        var pk = '#' + pid.toLowerCase(), pname = cellStr(cellOf(P, row, 'name'));
+        if (has(pos, pk)) { note1(issues, '', pname || pid, 'duplicate_position', 'Повтор посади ' + pid + ' (рядок ' + (P.first + i) + ') — діє перший рядок'); return; }
+        pos[pk] = { order: ++posN, name: pname, department: cellStr(cellOf(P, row, 'department')),
+          roles: okRoles(cellOf(P, row, 'roles'), issues, '', pname || pid, 'типові ролі посади ' + pid) };
+      });
+      // працівники; зауваження до неактивних не збираємо — вони нічого не вирішують
+      var seen = {}, people = [];
+      E.rows.forEach(function (row, i) {
+        if (!Array.isArray(row)) return;
+        var id = cellStr(cellOf(E, row, 'emp_id')), full = cellStr(cellOf(E, row, 'name')), short = cellStr(cellOf(E, row, 'short_name'));
+        var nm = full || short, at = E.first + i, mine = [];
+        if (!id) { if (nm) note1(issues, '', nm, 'no_id', 'Немає emp_id (рядок ' + at + ') — людину пропущено'); return; }
+        if (id.length > 80) { note1(issues, id.slice(0, 80), nm, 'bad_id', 'Задовгий emp_id (рядок ' + at + ') — людину пропущено'); return; }
+        if (has(seen, '#' + id)) { note1(issues, id, nm, 'duplicate', 'Повтор emp_id (рядок ' + at + ') — діє перший рядок'); return; }
+        seen['#' + id] = 1;
+        var active = ACTIVE_RE.test(cellStr(cellOf(E, row, 'status')).toLowerCase());
+        var pid = cellStr(cellOf(E, row, 'pos_id')), ps = pid && has(pos, '#' + pid.toLowerCase()) ? pos['#' + pid.toLowerCase()] : null;
+        if (!nm) note1(mine, id, id, 'no_name', 'Не вказано ПІБ (рядок ' + at + ')');
+        if (pid && !ps) note1(mine, id, nm, 'no_position', 'Посади ' + pid + ' немає в довіднику посад — типові ролі не застосовано');
+        // ролі людини = (типові ролі посади ∪ додаткові) − відібрані
+        var del = {}, roles = [];
+        okRoles(cellOf(E, row, 'roles_del'), mine, id, nm, 'ролі відібрані').forEach(function (t) { del[t] = 1; });
+        (ps ? ps.roles : []).concat(okRoles(cellOf(E, row, 'roles_add'), mine, id, nm, 'ролі додатково')).forEach(function (t) {
+          if (!has(del, t) && roles.indexOf(t) < 0) roles.push(t);
+        });
+        roles.sort();
+        var pin = refPin(cellOf(E, row, 'pin'));
+        if (pin === null) {
+          // значення PIN у зауваження не потрапляє
+          note1(mine, id, nm, 'bad_pin', 'PIN має бути з 4–8 цифр (можливо, у клітинці загубився нуль на початку або є зайві символи) — поки що без PIN');
+          pin = '';
+        }
+        var mails = toEmails(cellStr(cellOf(E, row, 'email'))), goodMails = mails.filter(isEmail);
+        if (goodMails.length < mails.length) note1(mine, id, nm, 'bad_email', 'Некоректний email — не збережено');
+        var o = { id: id, name: nm, short_name: short, pos_id: pid, active: active, roles: roles.join(' '),
+          position: cellStr(cellOf(E, row, 'position')) || (ps ? ps.name : ''),
+          department: cellStr(cellOf(E, row, 'department')) || (ps ? ps.department : ''),
+          // хеш PIN і email потрібні лише тим, хто працює
+          email: active ? goodMails.join(', ') : '', pin_hash: active && pin ? pinMac(id, pin) : '',
+          posOrder: ps ? ps.order : posN + 1, has_name: !!nm };
+        var c = caps({ source: 'ref', roles: o.roles, pos_id: o.pos_id });
+        o.use = c.use; o.admin = c.admin;
+        o.role = roleByPosition(o.position, c.admin);
+        people.push(o);
+        if (active) issues = issues.concat(mine);
+      });
+      var local = {}, localActive = 0, activeN = 0;
+      tbl('staff').forEach(function (s) { local['#' + s.id] = s; if (s.source === 'ref' && s.active) localActive++; });
+      people.forEach(function (p) {
+        if (p.active) activeN++;
+        // без ПІБ у довіднику лишається попереднє імʼя (або сам emp_id), щоб людина не зникла зі списку
+        if (!p.has_name) p.name = has(local, '#' + p.id) && local['#' + p.id].name ? local['#' + p.id].name : p.id;
+      });
+      if (!activeN && localActive && !opts.force) throw bad('У довіднику немає жодного активного працівника — синхронізацію скасовано');
+      // порядок у списках: посади — як у довіднику, у межах посади — за абеткою
+      var rank = 0, lastPos = null;
+      people.slice().sort(function (a, b) {
+        return (a.posOrder - b.posOrder) || cmpStr(ukKey(a.name), ukKey(b.name)) || cmpStr(a.id, b.id);
+      }).forEach(function (p) {
+        if (p.posOrder !== lastPos) { lastPos = p.posOrder; rank = 0; }
+        p.sort = p.posOrder * 1000 + Math.min(++rank, 999);
+      });
+      var FIELDS = ['name', 'short_name', 'position', 'department', 'pos_id', 'role', 'roles', 'email', 'pin_hash', 'active'];
+      var ins = [], patches = [], sum = { added: 0, updated: 0, deactivated: 0, with_pin: 0, can_use: 0, can_admin: 0 };
+      people.forEach(function (p) {
+        var cur = has(local, '#' + p.id) ? local['#' + p.id] : null;
+        if (p.active) { if (p.pin_hash) sum.with_pin++; if (p.use) sum.can_use++; if (p.admin) sum.can_admin++; }
+        if (!cur) {
+          // звільнених, яких у «Персонал» ніколи не було, не додаємо
+          if (!p.active) return;
+          var row = assign(blank('staff'), { id: p.id, source: 'ref', synced: now, sort: p.sort, line_ids: [], pin: '' });
+          FIELDS.forEach(function (k) { row[k] = p[k]; });
+          ins.push(row);
+          sum.added++;
+          return;
+        }
+        // рядок із таким ID уже є (навіть заведений колись вручну) — далі його веде довідник; «Лінії» лишаються
+        var patch = { id: p.id }, ch = false;
+        FIELDS.forEach(function (k) { if (!sameVal(p[k], cur[k])) { patch[k] = p[k]; ch = true; } });
+        if (cur.source !== 'ref') { patch.source = 'ref'; ch = true; }
+        if (cur.pin) { patch.pin = ''; ch = true; }
+        if (ch) {
+          patch.synced = now; patch.sort = p.sort;
+          if (cur.source === 'ref' && cur.active && !p.active) sum.deactivated++; else sum.updated++;
+          patches.push(patch);
+        } else if (cur.sort !== p.sort) patches.push({ id: p.id, sort: p.sort });   // лише порядок — не «зміна»
+      });
+      // кого в довіднику вже немає — вимикаємо (рядок лишається: на нього посилаються журнали)
+      tbl('staff').forEach(function (s) {
+        if (s.source !== 'ref' || has(seen, '#' + s.id) || !(s.active || s.pin_hash || s.email)) return;
+        if (s.active) sum.deactivated++;
+        patches.push({ id: s.id, active: false, pin_hash: '', email: '', synced: now });
+      });
+      insertRows('staff', ins);
+      patchRows('staff', patches);
+      var changes = sum.added + sum.updated + sum.deactivated;
+      var note = 'Оновлено ' + K.fmtDT(now) + '. Активних працівників: ' + activeN + ', з PIN: ' + sum.with_pin + '. ' +
+        (changes ? 'Додано: ' + sum.added + ', змінено: ' + sum.updated + ', вимкнено: ' + sum.deactivated + '.' : 'Змін немає.') +
+        (issues.length ? ' Зауважень: ' + issues.length + '.' : '');
+      writeSettings({ staff_synced_at: now.toISOString(), staff_sync_note: note });
+      return { ok: true, total: people.length, active: activeN, added: sum.added, updated: sum.updated, deactivated: sum.deactivated,
+        with_pin: sum.with_pin, can_use: sum.can_use, can_admin: sum.can_admin,
+        issues: issues.slice(0, 200), issues_total: issues.length, synced_at: now, note: note };
+    }
+    /* хост не зміг прочитати довідник (немає доступу, аркуша …) — причина в налаштуваннях; час останнього
+       вдалого оновлення (staff_synced_at) не змінюється */
+    function staffSyncFailed(message) {
+      var note = 'Не оновлено ' + kit().fmtDT(nowD()) + ': ' + (txt(message, 300) || 'невідома помилка');
+      writeSettings({ staff_sync_note: note });
+      return { ok: true, note: note };
+    }
+    /* дія staff_sync («Оновити зараз»): довідник читає хост і кладе в req._ref — клієнт передати його не може */
+    function staffSync(r) {
+      var ref = r && r._ref;
+      if (!ref || typeof ref !== 'object' || !Array.isArray(ref.employees)) throw bad('Довідник підключається на сервері (у демо-режимі недоступно)');
+      if (!refMode()) throw bad('Довідник персоналу не підключено — вкажіть його адресу в налаштуваннях');
+      return importStaff(ref, { force: isTrue(r.force) });
     }
 
     /* ---------- листи: оформлення ---------- */
@@ -2955,8 +3494,8 @@ var LinesCore = (function () {
     function where(lineId, unitId) { var u = unitName(unitId); return lineName(lineId) + (u ? ' · ' + u : ''); }
 
     /* ---------- отримувачі листів ---------- */
-    /* хто, крім «Email керівництва» (manager_emails), отримує листи — за посадою в «Персонал» (активні, з email;
-       якщо в людини задано «Лінії» — лише про ці лінії): */
+    /* хто, крім «Email керівництва» (manager_emails), отримує листи (активні, з email; якщо в людини задано
+       «Лінії» — лише про ці лінії). Персонал ведуть вручну — за роллю в обліку: */
     var MAIL_ROLES = {
       digest: ['manager'],                                    // щоденний звіт — усім керівникам
       due: ['manager', 'mechanic', 'electrician'],            // настав строк ТО / ППР
@@ -2971,9 +3510,10 @@ var LinesCore = (function () {
         seen[k] = 1; out.push(k);
       };
       settings().manager_emails.forEach(add);
-      var roles = MAIL_ROLES[kind] || ['manager'];
-      tbl('staff').slice().sort(bySort).forEach(function (s) {
-        if (!s.active || roles.indexOf(s.role) < 0 || !s.email) return;
+      // персонал із довідника — усі листи тим, чия роль або посада є в roles_notify (email — з довідника)
+      var roles = MAIL_ROLES[kind] || ['manager'], ref = refMode();
+      staffNow().sort(bySort).forEach(function (s) {
+        if (!s.active || !s.email || (ref ? !inRoles(s, 'roles_notify') : roles.indexOf(s.role) < 0)) return;
         if (lineId && s.line_ids.length && s.line_ids.indexOf(lineId) < 0) return;
         toEmails(s.email).forEach(add);
       });
@@ -3144,8 +3684,28 @@ var LinesCore = (function () {
         });
       };
       var repairs = repEvents.length + repWorks.filter(function (w) { return !linked(w); }).length;
+      // підтвердження особи за добу: скільки записів (події, чек-листи, роботи) якого рівня і самі «слабкі» записи
+      var authN = emptyAuth(), WHAT = {};
+      var seeAuth = function (kind, r, what) {
+        if (!has(ids, r.line_id) || !inDay(r.ts) || !has(authN, r.auth)) return;
+        authN[r.auth]++;
+        if (has(WEAK_AUTH, r.auth)) WHAT[kind + ':' + r.id] = what;
+      };
+      data.evs.forEach(function (e) { seeAuth('events', e, 'Стан: ' + label('state', e.state)); });
+      data.checks.forEach(function (c) { seeAuth('checks', c, 'Чек-лист: ' + label('occasion', c.occasion)); });
+      data.works.forEach(function (w) { seeAuth('works', w, 'Робота: ' + w.title); });
+      var weakAll = weakAuth(dayFrom, now, lines.map(function (l) { return l.id; }), data, 0).reverse();
+      var weak = weakAll.slice(-15);
+      // довідник персоналу підключено, а оновлення не було понад 26 год (щогодинна синхронізація не працює)
+      var stale = '';
+      if (refMode()) {
+        var syncAt = parseDate(S.staff_synced_at, K);
+        if (!syncAt) stale = 'Довідник персоналу ще жодного разу не оновлювався';
+        else if (now.getTime() - syncAt.getTime() > 26 * HOUR) stale = 'Довідник персоналу не оновлювався з ' + K.fmtDT(syncAt);
+        if (stale) stale += ' — зміни в довіднику (нові люди, звільнені, PIN) не діють. Перевірте доступ до таблиці довідника.';
+      }
       var hasContent = dueItems.length > 0 || soonItems.length > 0 || failed.length > 0 || repairs > 0 || uncovered > 0 ||
-        longRuns > 0 || running.length > 0;
+        longRuns > 0 || running.length > 0 || authN.unverified + authN.unknown > 0 || !!stale;
 
       var subject = 'Облік ліній — звіт за ' + K.fmtD(now);
       var html = '', text = subject + '\n' + S.company + '\n';
@@ -3227,6 +3787,24 @@ var LinesCore = (function () {
         html += h2('Ремонти та простої за добу') + tableHtml(rrows);
         text += '\nРЕМОНТИ ТА ПРОСТОЇ ЗА ДОБУ\n' + rtext.join('\n') + '\n';
       }
+      if (weakAll.length || stale) {
+        var at = 'Підтвердження особи за добу';
+        var sumText = 'Записів: з PIN — ' + authN.pin + ', без PIN — ' + authN.none + ', офлайн — ' + authN.offline +
+          ', не підтверджено — ' + authN.unverified + ', немає в списку персоналу — ' + authN.unknown;
+        var AUTH_COLOR = { offline: C.soon, unverified: C.due, unknown: C.due };
+        html += h2(at) +
+          (stale ? '<p style="margin:8px 0;color:' + C.due + ';font-weight:bold;">' + esc(stale) + '</p>' +
+            (S.staff_sync_note ? small(S.staff_sync_note) : '') : '') +
+          (weakAll.length ? '<p style="margin:8px 0;">' + esc(sumText) + '</p>' + tableHtml(weak.map(function (x) {
+            return trHtml([esc(K.fmtDT(x.ts)), pill(label('auth', x.auth), AUTH_COLOR[x.auth]) + ' ' + esc(x.operator || 'без імені') +
+              small(lineName(x.line_id) + ' · ' + WHAT[x.kind + ':' + x.id])]);
+          })) + (weakAll.length > weak.length ? small('…і ще ' + (weakAll.length - weak.length) + ' — усі є в журналі застосунку') : '') : '');
+        text += '\n' + at.toUpperCase() + '\n' + (stale ? 'УВАГА. ' + stale + (S.staff_sync_note ? '\n' + S.staff_sync_note : '') + '\n' : '') +
+          (weakAll.length ? sumText + '\n' + weak.map(function (x) {
+            return '— ' + K.fmtDT(x.ts) + ' · ' + lineName(x.line_id) + ' · ' + WHAT[x.kind + ':' + x.id] + ' · ' + (x.operator || 'без імені') +
+              ' — ' + label('auth', x.auth);
+          }).join('\n') + (weakAll.length > weak.length ? '\n…і ще ' + (weakAll.length - weak.length) : '') + '\n' : '');
+      }
       var stRows = [], stText = [];
       lines.forEach(function (l) {
         var st = l.cur_state || 'off';
@@ -3246,7 +3824,8 @@ var LinesCore = (function () {
         subject: subject, html: mailWrap(subject, 'Станом на ' + K.fmtDT(now), html), text: text + textFooter(),
         to: recipients('digest'), has_content: hasContent,
         counts: { due: dueItems.length, soon: soonItems.length, failed: failed.length, repairs: repairs, uncovered: uncovered,
-          long_runs: longRuns, running_long: running.length, stops: stopEvents.length }
+          long_runs: longRuns, running_long: running.length, stops: stopEvents.length,
+          auth: authN, auth_weak: weakAll.length, staff_stale: !!stale }
       };
     }
 
@@ -3263,6 +3842,7 @@ var LinesCore = (function () {
             if (!op || typeof op !== 'object') throw bad('Некоректна операція');
             var a = toStr(op.action);
             if (a === 'batch') throw bad('Вкладений пакет не дозволено');
+            if (has(ACTIONS, a) && ACTIONS[a].solo) throw bad('Дію «' + a + '» не можна надсилати в пакеті');
             cache = {};
             var r = route(a, op, ctx), out = { op_id: opId, ok: true, data: wire(r) };
             if (r && r.duplicate) out.duplicate = true;
@@ -3277,15 +3857,16 @@ var LinesCore = (function () {
     var ROUTES = {
       ping: function () { return { ok: true, version: VERSION, now: nowD(), company: settings().company }; },
       bootstrap: function (r, c) { return bootstrap(c); },
+      login: login,
       line: lineView,
       check_detail: checkDetail,
       history: history,
       dashboard: dashboard,
       plan: function (r) { var p = buildPlan(r.from, r.to); p.ok = true; return p; },
-      event: addEvent,
+      event: function (r, c) { return addEvent(r, c); },
       checklist: addChecklist,
       work: addWork,
-      reading: addReading,
+      reading: function (r, c) { return addReading(r, c); },
       batch: batch,
       admin_check: function () { return { ok: true }; },
       save: saveRow,
@@ -3294,7 +3875,8 @@ var LinesCore = (function () {
       settings_save: settingsSave,
       digest_preview: function () { var d = buildDigest(); d.ok = true; return d; },
       notices: noticesList,
-      recompute: function () { return recomputeAll(); }
+      recompute: function () { return recomputeAll(); },
+      staff_sync: staffSync
     };
     function route(action, req, ctx) {
       var info = has(ACTIONS, action) ? ACTIONS[action] : null;
@@ -3302,13 +3884,22 @@ var LinesCore = (function () {
       if (info.admin && !(ctx && ctx.admin)) throw AppError('ADMIN_REQUIRED');
       return ROUTES[action](req, ctx || {});
     }
+    /* ctx хоста: {admin — аварійний PIN власника перевірено, device}. Ядро (на копії ctx) додає: actor — хто діє
+       за токеном запиту (req.op_token); admin — аварійний PIN АБО особистий вхід керівника.
+       Операції пакета успадковують ctx запиту; свій op_token кожної операції — лише для підтвердження особи */
     function handle(req, ctx) {
       req = req && typeof req === 'object' ? req : {};
-      ctx = ctx || {};
+      var c = copy(ctx || {});
       var action = toStr(req.action), info = has(ACTIONS, action) ? ACTIONS[action] : null, ro = readOnly;
       // READ-дії хост виконує без store.lock — тож вони не пишуть у сховище (похідні значення — лише в пам'яті)
       readOnly = !(info && info.write);
-      try { return wire(route(action, req, ctx)); } catch (e) { return errorResponse(e); } finally { readOnly = ro; }
+      try {
+        // звичайним записам із планшета (подія, чек-лист, робота, показник) права не потрібні: їхній токен лише
+        // підтверджує особу (authOf) — «Персонал» заради кожного такого запису не читаємо
+        c.actor = info && info.write && !info.admin && action !== 'batch' ? null : actorOf(req);
+        c.admin = !!c.admin || !!(c.actor && c.actor.admin);
+        return wire(route(action, req, c));
+      } catch (e) { return errorResponse(e); } finally { readOnly = ro; }
     }
 
     return {
@@ -3316,6 +3907,13 @@ var LinesCore = (function () {
       env: env,
       store: store,
       handle: entry(handle),
+      // хто діє за токеном запиту — хосту, щоб вирішити про блокування для дій керівника (те саме робить handle)
+      actor: entry(actorOf),
+      verifyToken: verifyToken,
+      // синхронізація персоналу з довідником — викликати під блокуванням хоста; staffSyncFailed — якщо довідник не прочитано
+      importStaff: entry(importStaff),
+      staffSyncFailed: entry(staffSyncFailed),
+      recipients: entry(recipients),
       bootstrap: entry(bootstrap),
       addEvent: entry(addEvent),
       addChecklist: entry(addChecklist),
@@ -3490,14 +4088,22 @@ var LinesCore = (function () {
           interval_days: 3, warn_days: 1, auto: true, dur: 15, help: { from: 'start', days: 1 },
           instructions: 'Промити сопло та головку розчинником з промивальної пляшки, протерти безворсовою серветкою, виконати тест-друк.' }
       ],
+      // демо-персонал ведеться вручну (без довідника); PIN мають оператор лінії №1 і керівник
       staff: [
-        { id: 'S1', name: 'Олена Коваленко', role: 'operator', line_ids: ['L1'], pin: '1111', sort: 10 },
-        { id: 'S2', name: 'Ігор Мельник', role: 'operator', line_ids: ['L2'], sort: 20 },
-        { id: 'S3', name: 'Наталія Бондар', role: 'operator', line_ids: ['L3'], sort: 30 },
-        { id: 'S4', name: 'Сергій Ткаченко', role: 'operator', line_ids: ['L1', 'L2'], sort: 40 },
-        { id: 'S5', name: 'Андрій Шевчук', role: 'setter', line_ids: [], sort: 50 },
-        { id: 'S6', name: 'Віктор Олійник', role: 'mechanic', line_ids: [], sort: 60 },
-        { id: 'S7', name: 'Марина Кравченко', role: 'manager', line_ids: [], sort: 70 }
+        { id: 'S1', name: 'Олена Коваленко', short_name: 'Коваленко О.', position: 'Оператор лінії фасування', department: 'Цех фасування соусів',
+          role: 'operator', line_ids: ['L1'], pin: '1111', sort: 10 },
+        { id: 'S2', name: 'Ігор Мельник', short_name: 'Мельник І.', position: 'Оператор лінії фасування', department: 'Цех фасування соусів',
+          role: 'operator', line_ids: ['L2'], sort: 20 },
+        { id: 'S3', name: 'Наталія Бондар', short_name: 'Бондар Н.', position: 'Оператор етикетувальної лінії', department: 'Дільниця пакування',
+          role: 'operator', line_ids: ['L3'], sort: 30 },
+        { id: 'S4', name: 'Сергій Ткаченко', short_name: 'Ткаченко С.', position: 'Оператор лінії фасування', department: 'Цех фасування соусів',
+          role: 'operator', line_ids: ['L1', 'L2'], sort: 40 },
+        { id: 'S5', name: 'Андрій Шевчук', short_name: 'Шевчук А.', position: 'Наладчик обладнання', department: 'Служба головного механіка',
+          role: 'setter', line_ids: [], sort: 50 },
+        { id: 'S6', name: 'Віктор Олійник', short_name: 'Олійник В.', position: 'Механік', department: 'Служба головного механіка',
+          role: 'mechanic', line_ids: [], sort: 60 },
+        { id: 'S7', name: 'Марина Кравченко', short_name: 'Кравченко М.', position: 'Начальник виробництва', department: 'Адміністрація',
+          role: 'manager', line_ids: [], pin: '1234', sort: 70 }
       ],
       cfg: {
         L1: { ops: ['S1', 'S4'], start: 7 * 60 + 25, end: 19 * 60 + 25, rate: 1450, sat: 0.35, repairP: 0.09, products: [P[0], P[1]],
@@ -3584,9 +4190,29 @@ var LinesCore = (function () {
     var OPS = {};
     D.staff.forEach(function (s) { OPS[s.id] = s.name; });
 
+    /* записи працівників — як із планшета: вхід (login; PIN — у кого він є) і токен у кожному записі.
+       weak[пристрій] — зміна, коли планшет лінії був без зв'язку ('offline') або не підтвердив особу ('unverified') */
+    var PINS = {}, sess = {}, weak = {}, SIGNED = { event: 1, checklist: 1, work: 1, reading: 1 };
+    D.staff.forEach(function (s) { if (s.pin) PINS[s.id] = s.pin; });
+    function tokenFor(id, ts) {
+      var c = sess[id];
+      if (!c || ts < c.from || ts > c.to) {
+        clock = ts;
+        var r = app.handle({ action: 'login', staff_id: id, pin: PINS[id] || '' }, {});
+        if (!r.ok) throw new Error('seedDemo: login ' + id + ' — ' + r.error + ': ' + r.message);
+        c = sess[id] = { token: r.token, from: ts, to: toMs(r.exp) };
+      }
+      return c.token;
+    }
     function call(action, params, ts, device) {
-      clock = Math.min(ts, nowMs) + 1000;
-      var r = app.handle(assign({ action: action }, params), { admin: true, device: device || 'Керівник (демо)' });
+      var req = assign({ action: action }, params), at = Math.min(ts, nowMs);
+      if (has(SIGNED, action) && req.staff_id) {
+        var mode = has(weak, device) ? weak[device] : '';
+        if (mode === 'offline') req.auth_hint = 'offline';
+        else if (!mode) req.op_token = tokenFor(req.staff_id, at);
+      }
+      clock = at + 1000;
+      var r = app.handle(req, { admin: true, device: device || 'Керівник (демо)' });
       if (!r.ok) throw new Error('seedDemo: ' + action + ' — ' + r.error + ': ' + r.message);
       return r;
     }
@@ -3595,12 +4221,14 @@ var LinesCore = (function () {
     var cfgTs = t0 - DAY;
     var save = function (table, row) { return call('save', { table: table, row: row }, cfgTs); };
     D.lines.forEach(function (l) { save('lines', l); });
+    D.staff.forEach(function (s) { save('staff', s); });
     D.units.forEach(function (u) { save('units', u); });
     D.meters.forEach(function (m) {
       var row = copy(m);
       delete row.init;
       save('meters', row);
-      if (m.init) call('reading', { id: nid('r'), ts: new Date(cfgTs), meter_id: m.id, value: m.init, note: 'Початковий показник' }, cfgTs);
+      if (m.init) call('reading', { id: nid('r'), ts: new Date(cfgTs), meter_id: m.id, value: m.init, note: 'Початковий показник',
+        operator: OPS.S7, staff_id: 'S7' }, cfgTs);
     });
     D.items.forEach(function (it) {
       var row = copy(it);
@@ -3620,7 +4248,6 @@ var LinesCore = (function () {
       if (h.used_meter) row.used_meter = h.used_meter;
       save('rules', row);
     });
-    D.staff.forEach(function (s) { save('staff', s); });
 
     /* --- симуляція роботи ліній --- */
     var st = {}, runMs = { L1: 0, L2: 0, L3: 0 }, product = { L1: P[0], L2: P[3], L3: P[0] };
@@ -3692,7 +4319,7 @@ var LinesCore = (function () {
       return call('work', assign({ id: nid('w'), ts: new Date(ts), line_id: L }, o), ts, CFG[L].device);
     }
     function reading(L, meterId, value, ts, op) {
-      return call('reading', { id: nid('r'), ts: new Date(ts), meter_id: meterId, value: value, operator: OPS[op] || '' }, ts, CFG[L].device);
+      return call('reading', { id: nid('r'), ts: new Date(ts), meter_id: meterId, value: value, operator: OPS[op] || '', staff_id: op || '' }, ts, CFG[L].device);
     }
     function maintSession(L, startTs, list) {
       var mech = 'S6';
@@ -3702,7 +4329,7 @@ var LinesCore = (function () {
         var dur = r.dur || irand(15, 35);
         var w = work(L, { started: new Date(cur), unit_id: r.unit_id, rule_id: r.id, work_type: r.work_type, title: r.title,
           description: 'Виконано згідно з регламентом. ' + (r.instructions || ''), parts: r.work_type === 'replace' ? r.part : '',
-          performer: OPS[mech], staff_id: mech, duration_min: dur, downtime_min: 0 }, cur + dur * MIN);
+          performer: OPS[mech], performer_id: mech, staff_id: mech, duration_min: dur, downtime_min: 0 }, cur + dur * MIN);
         lastW = w.work.id;
         cur += (dur + 3) * MIN;
       });
@@ -3719,7 +4346,7 @@ var LinesCore = (function () {
       var np = others.length ? pick(others) : cur;
       ev(L, 'setup', s, { operator: OPS[op], staff_id: op, note: 'Переналаштування: ' + cur + ' → ' + np });
       work(L, { started: new Date(s + 2 * MIN), unit_id: c.coUnit, work_type: 'changeover', title: 'Переналаштування на ' + np,
-        params: c.params(np), product: np, performer: OPS.S5, staff_id: 'S5', duration_min: dur - 12, downtime_min: dur }, s + (dur - 10) * MIN);
+        params: c.params(np), product: np, performer: OPS.S5, performer_id: 'S5', staff_id: op, duration_min: dur - 12, downtime_min: dur }, s + (dur - 10) * MIN);
       checklist(L, 'changeover', s + dur * MIN, { op: op, product: np, dur: 8, then: { state: 'run' } });
       product[L] = np;
     }
@@ -3727,7 +4354,7 @@ var LinesCore = (function () {
       var rp = pick(CFG[L].repairs);
       ev(L, 'repair', s, { reason: rp.cause, operator: OPS[op], staff_id: op });
       var w = work(L, { started: new Date(s + 4 * MIN), unit_id: rp.unit, work_type: 'repair', title: rp.fix, cause: rp.cause, parts: rp.parts,
-        performer: OPS.S6, staff_id: 'S6', duration_min: dur - 8, downtime_min: dur, product: product[L] }, s + (dur - 2) * MIN);
+        performer: OPS.S6, performer_id: 'S6', staff_id: op, duration_min: dur - 8, downtime_min: dur, product: product[L] }, s + (dur - 2) * MIN);
       ev(L, 'run', s + dur * MIN, { ref_id: w.work.id, operator: OPS[op], staff_id: op });
     }
     function endShift(L, key, tE, op, flags) {
@@ -3749,7 +4376,7 @@ var LinesCore = (function () {
         var cs = tE + 3 * MIN, cd = irand(40, 60);
         var wc = work(L, { started: new Date(cs), work_type: 'clean', title: 'Санобробка лінії наприкінці тижня',
           description: 'Розбирання продуктового тракту, миття лужним і кислотним розчином, дезінфекція, ополіскування.',
-          performer: OPS[op], staff_id: op, duration_min: cd }, cs + cd * MIN);
+          performer: OPS[op], performer_id: op, staff_id: op, duration_min: cd }, cs + cd * MIN);
         ev(L, 'off', cs + cd * MIN + MIN, { ref_id: wc.work.id, operator: OPS[op], staff_id: op });
       }
     }
@@ -3768,6 +4395,8 @@ var LinesCore = (function () {
         var others = c.products.filter(function (x) { return x !== product[L]; });
         if (others.length) product[L] = pick(others);
       }
+      // зміна, коли планшет лінії був без зв'язку / не підтвердив особу (до кінця зміни)
+      if (flags.weak) weak[c.device] = flags.weak;
       var prod = product[L];
       if (flags.noCheck) {
         ev(L, 'run', tStart, { operator: OPS[op], staff_id: op, product: prod, note: 'Планшет був розряджений, чек-лист не заповнено' });
@@ -3776,7 +4405,7 @@ var LinesCore = (function () {
           then: { state: 'repair', reason: c.critReason } });
         var rd = irand(40, 70);
         var w = work(L, { started: new Date(tStart + 5 * MIN), unit_id: c.critUnit, work_type: 'repair', title: c.critFix, cause: c.critReason,
-          parts: c.critParts, performer: OPS.S6, staff_id: 'S6', duration_min: rd - 8, downtime_min: rd, product: prod }, tStart + (rd - 2) * MIN);
+          parts: c.critParts, performer: OPS.S6, performer_id: 'S6', staff_id: op, duration_min: rd - 8, downtime_min: rd, product: prod }, tStart + (rd - 2) * MIN);
         ev(L, 'run', tStart + rd * MIN, { operator: OPS[op], staff_id: op, ref_id: w.work.id, product: prod });
       } else if (flags.forcedMissing && c.forcedSkip) {
         checklist(L, 'start', tStart, { op: op, product: prod, gen: { skip: c.forcedSkip }, comment: c.forcedComment, forced: true, then: { state: 'run' } });
@@ -3808,6 +4437,7 @@ var LinesCore = (function () {
         cursor = st[L].ts;
       }
       endShift(L, key, Math.max(tEnd, st[L].ts + 20 * MIN), op, flags);
+      delete weak[c.device];
     }
 
     var SPECIAL = [
@@ -3816,6 +4446,8 @@ var LinesCore = (function () {
       { L: 'L3', at: 17, flag: 'forcedMissing', start: true }, { L: 'L2', at: 20, flag: 'noEndCheck' },
       { L: 'L2', at: 14, flag: 'repair' }, { L: 'L3', at: 27, flag: 'repair' }
     ];
+    // кілька змін без підтвердження особи (не випадкові — щоб не зсувати решту демо-історії): back — днів до «сьогодні»
+    var WEAK_SHIFTS = [{ L: 'L2', back: 5, mode: 'offline' }, { L: 'L3', back: 9, mode: 'unverified' }, { L: 'L1', back: 24, mode: 'offline' }];
     var scheduled = {};
     D.rules.forEach(function (r) {
       if (!r.scheduled) return;
@@ -3847,6 +4479,11 @@ var LinesCore = (function () {
           flags[sp.flag] = true;
           sp.used = true;
           if (sp.start) startUsed = true;
+        });
+        WEAK_SHIFTS.forEach(function (w) {
+          if (w.used || w.L !== L || days < w.back || di < days - w.back) return;
+          flags.weak = w.mode;
+          w.used = true;
         });
         workDay(L, key, flags);
       });
@@ -3923,7 +4560,7 @@ var LinesCore = (function () {
     createApp: createApp,
     seedDemo: seedDemo,
     sha256: sha256,
-    pinHash: pinHash,
+    hmac: hmac,
     wire: wire,
     util: {
       uuid: uuid,
@@ -3949,6 +4586,10 @@ var LinesCore = (function () {
       toEnums: toEnums,
       toEmails: toEmails,
       isEmail: isEmail,
+      roleTokens: roleTokens,
+      sheetId: sheetId,
+      safeEq: safeEq,
+      ukKey: ukKey,
       esc: esc,
       fmtNum: fmtNum,
       fmtHours: fmtHours,
