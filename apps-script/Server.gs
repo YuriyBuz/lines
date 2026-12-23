@@ -107,9 +107,14 @@ var FIND_GAP_ROWS = 20;                 // findBy(): знайдені рядки
 var ADMIN_FAILS_PER_DEVICE = 10;        // невдалих спроб PIN керівника з одного пристрою …
 var ADMIN_FAILS_GLOBAL = 60;            // … і з усіх пристроїв разом …
 var ADMIN_WINDOW_SEC = 600;             // … за 10 хвилин
-var LOGIN_FAILS_PER_DEVICE = 5;         // невірних PIN працівника: на одну людину з одного пристрою …
-var LOGIN_FAILS_PER_STAFF = 15;         // … на одну людину з усіх пристроїв …
-var LOGIN_FAILS_GLOBAL = 100;           // … і на всіх разом — за ті самі 10 хвилин
+var LOGIN_FAILS_PER_DEVICE = 5;         // невірних PIN працівника: на одну людину з одного пристрою за ті самі 10 хвилин …
+var LOGIN_FAILS_GLOBAL = 100;           // … і на всіх разом
+var LOCK_WINDOW_SEC = 21600;            // «довге» вікно — 6 годин (найдовший строк зберігання в CacheService)
+var LOGIN_FAILS_PER_STAFF = 15;         // РІЗНИХ невірних PIN на одну людину з усіх пристроїв за 6 годин — далі пауза до кінця вікна
+var ADMIN_FAILS_LONG = 30;              // РІЗНИХ невірних аварійних PIN з усіх пристроїв за 6 годин — так само
+var LOGIN_FAILS_LONG = 80;              // РІЗНИХ невірних PIN на всіх людей разом за 6 годин — пауза перевірки PIN для всіх
+var LOCK_MANY = 3;                      // пауза в стількох людей за 6 годин — окремий лист «схоже на підбір»
+var REF_CHANGES_MAX = 6;                // підключень / відключень довідника персоналу із застосунку за 6 годин
 var LOGIN_LOCK_MS = 5000;               // скільки чекати блокування, щоб записати невдалу спробу без втрат
 var AUTH_SECRET_RE = /^[0-9a-f]{64}$/;  // секрет підпису (властивість скрипту AUTH_SECRET)
 var AUTH_FRESH_ = false;                // у цьому виконанні створено новий AUTH_SECRET (див. secretSync_)
@@ -223,25 +228,41 @@ function handleRequest_(req) {
       return errOut_('BAD_TOKEN');
     }
     var adm = adminAuth_(req, props);
-    if (info && info.admin && adm.limited) return errOut_('RATE_LIMIT');
+    // аварійний PIN зараз не перевіряється (пауза після невірних спроб): запит із ним не виконуємо взагалі — інакше
+    // «Керівництво» отримало б дані без прав керівника й вирішило б, що PIN більше не діє
+    if (adm.busy) return errOut_('LOCKED');
+    if (adm.limited) return errOut_('RATE_LIMIT');
     var ctx = { admin: adm.admin, device: str_(req.device).slice(0, 120) };
     var store = new SheetStore(), env = gasEnv_();
     var app = LinesCore.createApp(store, env);
     secretSync_(store, app);
-    if (action === 'login') return loginAction_(req, ctx, app, env.secret);
+    if (adm.locked) lockAlert_(store, app, { what: 'owner', until: adm.locked });
+    if (action === 'login') return loginAction_(req, ctx, store, app, env.secret);
     if (info && info.admin) {
       // Дія керівника: аварійний PIN власника (adminAuth_) або особистий вхід — токен із login (req.op_token), роль
       // керівника і вхід саме з PIN. Ядро перевіряє це й саме, але без прав дію не передаємо йому взагалі: запис
       // керівника має виконуватися лише під блокуванням. «Персонал» заради токена читаємо тільки тут
+      var by = 'аварійний PIN власника';
       if (!ctx.admin) {
         var who = app.actor(req);
         if (!who || !who.admin) return errOut_('ADMIN_REQUIRED');
+        by = who.name + ' (особистий вхід)';
       }
       if (action === 'staff_sync') return staffSyncAction_(req, ctx, store, app);
+      var refOff = null;
       if (action === 'settings_save') {
         var ch = refChange_(req.values, store, env, app);
         if (ch && ch.error) return ch.error;
-        if (ch) return settingsRef_(req, ctx, store, env, app, ch);
+        if (ch || refClears_(req.values, app)) {
+          // підключення й відключення довідника: не частіше REF_CHANGES_MAX (вдалих) за 6 годин і з листом керівникам
+          if (!refQuota_(false)) {
+            return errOut_('RATE_LIMIT', 'Довідник персоналу вже кілька разів перемикали за останні години — наступну зміну ' +
+              'можна зробити пізніше або з меню таблиці «' + MENU_TITLE + '»');
+          }
+          var alertTo = app.recipients('digest');
+          if (ch) return settingsRef_(req, ctx, store, env, app, ch, { by: by, also: alertTo });
+          refOff = { mode: 'off', by: by, also: alertTo, device: ctx.device };
+        }
       }
     }
     var res;
@@ -250,6 +271,7 @@ function handleRequest_(req) {
       res = store.lock(function () {
         var r = app.handle(req, ctx);
         var list = takeNotify_(r);
+        if (r && r.ok && refOff) { refQuota_(true); list.push(app.refNotice(refOff)); }
         if (list.length) {
           try { deliver_(store, app, list); } catch (e) { console.error('Сповіщення не надіслано: ' + errText_(e)); }
         }
@@ -286,47 +308,129 @@ function dropRef_(o) {
   if (o._ref !== undefined) o._ref = null;   // значення з прототипу (якщо він усе ж підмінений) перекриваємо власним порожнім
 }
 
-/* Вхід працівника (login): PIN перевіряє ядро, сервер обмежує підбір трьома лічильниками CacheService (вікно —
-   ADMIN_WINDOW_SEC): людина + пристрій, людина з усіх пристроїв, усі разом. Рахується лише відповідь BAD_PIN;
-   повтор того самого невірного PIN з того самого пристрою — один раз; вдалий вхід скидає лічильник «людина +
-   пристрій». У кеші — тільки ключований відбиток останньої невдалої спроби, не PIN; PIN не потрапляє й у журнал.
-   Запит без PIN підбором бути не може — його не обмежуємо. Блокування сховища тут не потрібне (login — читання) */
-function loginAction_(req, ctx, app, secret) {
+/* Вхід працівника (login): PIN перевіряє ядро, сервер обмежує підбір лічильниками CacheService:
+     • людина + пристрій — LOGIN_FAILS_PER_DEVICE невірних PIN за 10 хвилин (помилки набору);
+     • усі разом — LOGIN_FAILS_GLOBAL за 10 хвилин (потік запитів);
+     • людина з усіх пристроїв — LOGIN_FAILS_PER_STAFF РІЗНИХ невірних PIN за 6 годин;
+     • усі люди разом — LOGIN_FAILS_LONG РІЗНИХ невірних PIN за 6 годин (підбір «потроху в кожного»).
+   Поки діє будь-яка з пауз, PIN не перевіряється: відповідь RATE_LIMIT з until (до коли) і locked — true для
+   «довгих» пауз. Роботу це не зупиняє: планшет пропонує працювати без підтвердження (записи отримують позначку
+   «Не підтверджено»), у «Керівництво» під час паузи не ввійти. Про «довгі» паузи керівникам іде лист (lockAlert_),
+   знімає їх меню «Зняти паузи входу» (unlockLogins).
+   Рахується лише відповідь BAD_PIN; повтор того самого невірного PIN не рахується (з того самого пристрою — зовсім,
+   у «довгих» вікнах — для тієї самої людини); вдалий вхід скидає лише лічильник «людина + пристрій». У кеші — тільки
+   ключовані відбитки невдалих спроб, не PIN; PIN не потрапляє й у журнал. Запит без PIN підбором бути не може —
+   його не обмежуємо й виконуємо без блокування.
+   Запит із PIN виконується лише під блокуванням скрипту (pinLock_): перевірка лічильників, сама перевірка PIN і
+   запис невдалої спроби — одна неподільна дія. Інакше пачка одночасних запитів устигала б пройти перевірку
+   лічильників до першого запису, а «чуже» довге блокування дозволяло б губити спроби. Блокування зайняте довше
+   LOGIN_LOCK_MS — PIN не перевіряється зовсім (LOCKED: «спробуйте ще раз») */
+function loginAction_(req, ctx, store, app, secret) {
   var sid = LinesCore.util.toStr(req.staff_id), pin = LinesCore.util.toStr(req.pin);
-  if (!sid || !pin) return app.handle(req, ctx);
-  var cache = CacheService.getScriptCache(), K = loginKeys_(sid, req.device);
-  var d = failGet_(cache, K.dev), p = failGet_(cache, K.staff), g = failGet_(cache, K.all);
-  if (d.n >= LOGIN_FAILS_PER_DEVICE || p.n >= LOGIN_FAILS_PER_STAFF || g.n >= LOGIN_FAILS_GLOBAL) return errOut_('RATE_LIMIT');
-  var res = app.handle(req, ctx);
-  if (res && res.ok) {
-    try { cache.remove(K.dev); } catch (e) { /* кеш недоступний */ }
-  } else if (res && res.error === 'BAD_PIN') {
-    loginFail_(cache, K, LinesCore.hmac(secret, 'login-fail|' + sid + '|' + pin).slice(0, 16));
+  if (!sid || !pin || sid.length > 120) return app.handle(req, ctx);       // задовгий код — не людина зі списку (NOT_FOUND)
+  var lk = pinLock_(), res, hit = null;
+  if (!lk) return errOut_('LOCKED');
+  try {
+    var cache = CacheService.getScriptCache(), K = loginKeys_(sid, req.device), L = LOCK_WINDOW_SEC, W = ADMIN_WINDOW_SEC;
+    var c = failGet_(cache, K.staff, L);
+    if (c.n >= LOGIN_FAILS_PER_STAFF) return lockedOut_(app, 'staff', c.t + L * 1000);
+    c = failGet_(cache, K.long, L);
+    if (c.n >= LOGIN_FAILS_LONG) return lockedOut_(app, 'all', c.t + L * 1000);
+    c = failGet_(cache, K.dev);
+    if (c.n >= LOGIN_FAILS_PER_DEVICE) return lockedOut_(app, 'device', c.t + W * 1000);
+    c = failGet_(cache, K.all);
+    if (c.n >= LOGIN_FAILS_GLOBAL) return lockedOut_(app, 'flood', c.t + W * 1000);
+    res = app.handle(req, ctx);
+    if (res && res.ok) {
+      try { cache.remove(K.dev); } catch (e) { /* кеш недоступний */ }
+    } else if (res && res.error === 'BAD_PIN') {
+      hit = loginFail_(cache, K, LinesCore.hmac(secret, 'login-fail|' + sid + '|' + pin.slice(0, 64)).slice(0, 16));
+    }
+  } finally {
+    lk.releaseLock();
   }
+  if (hit) lockAlert_(store, app, { what: 'staff', staff_id: sid, until: hit.until, count: hit.count, all: hit.all });
   return res;
 }
+/* блокування скрипту на час перевірки PIN → блокування (звільнити: releaseLock) | null — зайняте */
+function pinLock_() {
+  try { var lk = LockService.getScriptLock(); return lk.tryLock(LOGIN_LOCK_MS) ? lk : null; } catch (e) { return null; }
+}
 function loginKeys_(sid, device) {
-  return { dev: 'fl_lg_' + LinesCore.sha256('lg:' + JSON.stringify([sid, str_(device)])).slice(0, 32),
-    staff: 'fl_ls_' + LinesCore.sha256('ls:' + sid).slice(0, 32), all: 'fl_lg_all' };
+  return { dev: 'fl_lg_' + LinesCore.sha256('lg:' + JSON.stringify([sid, str_(device).slice(0, 120)])).slice(0, 32),
+    staff: 'fl_ls_' + LinesCore.sha256('ls:' + sid).slice(0, 32), all: 'fl_lg_all', long: 'fl_lg_long', locks: 'fl_lk_n' };
 }
-/* записати невдалу спробу. Під коротким блокуванням скрипту — щоб паралельні запити не «губили» спроби одна одної
-   (кожен прочитав би той самий лічильник і записав +1); блокування зайняте — рахуємо без нього */
+/* відповідь на вхід, коли PIN зараз не перевіряється. why: 'staff' | 'all' — «довга» пауза (locked: true),
+   'device' | 'flood' — коротка; until — до коли (мс) */
+function lockedOut_(app, why, until) {
+  var at = '', end = new Date(until);
+  try { at = app.timeKit().fmtHM(end); } catch (e) { at = ''; }
+  var till = at ? ' до ' + at : '';
+  var text = why === 'staff' ? 'Вхід із PIN для цієї людини призупинено' + till + ' — забагато невірних PIN'
+    : why === 'all' ? 'Перевірку PIN призупинено для всіх' + till + ' — забагато невірних PIN'
+      : why === 'device' ? 'Забагато невірних PIN — на цьому пристрої PIN цієї людини не перевіряється' + till
+        : 'Забагато невдалих спроб входу — PIN не перевіряється' + till;
+  var r = errOut_('RATE_LIMIT', text);
+  r.locked = why === 'staff' || why === 'all';
+  r.until = end.toISOString();
+  return r;
+}
+/* записати невдалу спробу входу працівника (виклик — під pinLock_). → null або {until, count, all}: until — до коли
+   пауза цієї людини, якщо почалася саме зараз (count — у скількох людей пауза почалася за останні 6 годин);
+   all — до коли пауза для всіх, якщо почалася саме зараз */
 function loginFail_(cache, K, mark) {
-  var lk = null;
-  if (LOCK_HELD_ === 0) {
-    try { lk = LockService.getScriptLock(); if (!lk.tryLock(LOGIN_LOCK_MS)) lk = null; } catch (e) { lk = null; }
+  var d = failGet_(cache, K.dev);
+  if (d.last === mark) return null;          // той самий невірний PIN з цього пристрою вже враховано
+  d.last = mark;
+  failBump_(cache, K.dev, d);
+  failBump_(cache, K.all, failGet_(cache, K.all));
+  var out = null, all = longBump_(cache, K.long, mark, LOGIN_FAILS_LONG);
+  if (all) out = { all: all };
+  var until = longBump_(cache, K.staff, mark, LOGIN_FAILS_PER_STAFF);
+  if (until) {
+    var c = failGet_(cache, K.locks, LOCK_WINDOW_SEC);
+    failBump_(cache, K.locks, c, LOCK_WINDOW_SEC);
+    out = out || {};
+    out.until = until;
+    out.count = c.n;
   }
+  return out;
+}
+/* «Довгий» лічильник РІЗНИХ невірних PIN (вікно LOCK_WINDOW_SEC): уже врахований PIN (його відбиток mark) вдруге не
+   рахується — планшет, що повторює той самий невірний PIN, паузи не спричинить.
+   → до коли діє пауза (мс), якщо саме ця спроба довела лічильник до cap; інакше 0 */
+function longBump_(cache, key, mark, cap) {
+  var o = failGet_(cache, key, LOCK_WINDOW_SEC), seen = Array.isArray(o.m) ? o.m : [];
+  if (seen.indexOf(mark) >= 0) return 0;
+  if (seen.length < cap) seen.push(mark);
+  o.m = seen;
+  failBump_(cache, key, o, LOCK_WINDOW_SEC);
+  return o.n === cap ? o.t + LOCK_WINDOW_SEC * 1000 : 0;
+}
+/* Лист керівникам про паузу входу (текст і ключ — ядро, lockNotice: не частіше одного листа кожного виду на чверть
+   доби). Надсилання й запис у «Сповіщення» — під блокуванням сховища. Будь-який збій — лише в журнал (без імен):
+   відповідь на сам запит від листа не залежить.
+   o: {what: 'staff' | 'owner', staff_id, until (мс) — пауза людини / власника, count — у скількох людей пауза за
+   останні 6 годин, all (мс) — пауза для всіх} */
+function lockAlert_(store, app, o) {
   try {
-    var d = failGet_(cache, K.dev);
-    if (d.last === mark) return;             // той самий невірний PIN з цього пристрою вже враховано
-    d.last = mark;
-    failBump_(cache, K.dev, d);
-    failBump_(cache, K.staff, failGet_(cache, K.staff));
-    failBump_(cache, K.all, failGet_(cache, K.all));
-  } finally {
-    if (lk) lk.releaseLock();
+    var owner = o.what === 'owner', hours = Math.round(LOCK_WINDOW_SEC / 3600), list = [];
+    var note = function (what, fails, extra) { list.push(app.lockNotice(copyTo_({ what: what, fails: fails, hours: hours, menu: MENU_TITLE }, extra))); };
+    if (owner) note('owner', ADMIN_FAILS_LONG, { until: new Date(o.until) });
+    else {
+      if (o.until) note('staff', LOGIN_FAILS_PER_STAFF, { staff_id: o.staff_id, until: new Date(o.until) });
+      if (o.until && o.count >= LOCK_MANY) note('many', LOGIN_FAILS_PER_STAFF, { count: o.count });
+      if (o.all) note('all', LOGIN_FAILS_LONG, { until: new Date(o.all) });
+    }
+    if (!list.length) return;
+    console.warn('Пауза входу після невірних PIN: ' + (owner ? 'аварійний PIN власника' : (o.all ? 'для всіх' : 'PIN працівника') +
+      (o.count > 1 ? ' (уже ' + o.count + ' людей за ' + hours + ' год)' : '')));
+    store.lock(function () { deliver_(store, app, list); });
+  } catch (e) {
+    console.warn('Лист про паузу входу не надіслано: ' + errText_(e));
   }
 }
+function copyTo_(a, b) { var r = copy_(a); for (var k in b) if (has_(b, k)) r[k] = b[k]; return r; }
 
 /* Дія staff_sync («Оновити зараз» у «Керівництві»): довідник читає сервер — поза блокуванням (чужа таблиця, повільно),
    а запис у «Персонал» робить ядро під блокуванням, отримавши прочитане в req._ref */
@@ -374,14 +478,36 @@ function refChange_(values, store, env, app) {
 }
 /* settings_save, що підключає довідник: спершу читаємо його за НОВОЮ адресою й назвами аркушів (поза блокуванням).
    Не прочитали — BAD_REQUEST, і нічого не збережено; прочитали — зберігаємо разом із людьми (saveWithRef_) */
-function settingsRef_(req, ctx, store, env, app, ch) {
+function settingsRef_(req, ctx, store, env, app, ch, note) {
   var ref;
   try { ref = readStaffRef_(ch.S); } catch (e) { return LinesCore.util.errorResponse(e); }
   return store.lock(function () {
     var r = saveWithRef_(store, env, app, req.values, ref, ctx, req.op_token);
-    if (r && r.ok) afterWrite_('settings_save', req, store, app);
+    if (r && r.ok) {
+      afterWrite_('settings_save', req, store, app);
+      refQuota_(true);
+      refAlert_(store, app, { mode: 'on', by: note && note.by, also: note && note.also, device: ctx.device, sum: r.staff_sync });
+    }
     return r;
   });
+}
+/* settings_save очищає адресу підключеного довідника (назад до ручного ведення персоналу) */
+function refClears_(values, app) {
+  return !!values && typeof values === 'object' && !Array.isArray(values) && has_(values, 'staff_source') &&
+    str_(values.staff_source) === '' && !!app.settings().staff_source;
+}
+/* не більше REF_CHANGES_MAX вдалих підключень / відключень довідника із застосунку за 6 годин: кожне перемикання
+   одразу міняє людей і PIN на всіх планшетах і шле лист керівникам. Невдалі спроби (немає доступу, не той аркуш)
+   не рахуються; меню таблиці цим не обмежене. use — зарахувати ще одну зміну. → true — можна */
+function refQuota_(use) {
+  var cache = CacheService.getScriptCache(), c = failGet_(cache, 'fl_ref_n', LOCK_WINDOW_SEC);
+  if (c.n >= REF_CHANGES_MAX) return false;
+  if (use) failBump_(cache, 'fl_ref_n', c, LOCK_WINDOW_SEC);
+  return true;
+}
+/* лист керівникам про підключення / відключення довідника (виклик — під блокуванням сховища); збій — у журнал */
+function refAlert_(store, app, o) {
+  try { deliver_(store, app, [app.refNotice(o)]); } catch (e) { console.warn('Лист про зміну довідника персоналу не надіслано: ' + errText_(e)); }
 }
 /* Під блокуванням: зберегти налаштування values разом із людьми з щойно прочитаного довідника ref. Спершу все
    перевіряється в памʼяті на свіжих даних: значення чи довідник не годяться (немає стовпця, жодного активного …) —
@@ -402,20 +528,23 @@ function saveWithRef_(store, env, app, values, ref, ctx, opToken) {
   var r = app.handle({ action: 'settings_save', values: first, op_token: opToken }, ctx);    // і права керівника — ще раз, уже під блокуванням
   if (!r || !r.ok) return r;
   var sum = app.importStaff(ref);
-  r = app.handle({ action: 'settings_save', values: last, op_token: opToken }, ctx);
+  // права щойно перевірено під цим самим блокуванням: після importStaff сам керівник міг зникнути зі списку (його
+  // немає в новому довіднику) — зупинка тут лишила б нових людей зі старою адресою довідника
+  r = app.handle({ action: 'settings_save', values: last }, { admin: true, device: ctx && ctx.device });
   if (r && r.ok) r.staff_sync = LinesCore.wire(sum);
   return r;
 }
 
 /* settings_save у пакеті не може підключати довідник персоналу чи міняти назви його аркушів: довідник читає сервер,
    і лише окремим запитом (інакше режим довідника ввімкнувся б без перевірки й без людей). Такі операції до ядра
-   не доходять — на їхньому місці у відповіді пакета помилка; решта операцій виконується. Очистити адресу можна */
+   не доходять — на їхньому місці у відповіді пакета помилка; решта операцій виконується. Відключення довідника
+   (очищення адреси) — так само лише окремим запитом: воно теж обмежене за кількістю й сповіщає керівників */
 function batchHold_(req) {
   var held = [], keep = [];
   if (!Array.isArray(req.ops) || req.ops.length > 50) return held;      // завеликий пакет ядро відхилить цілком
   req.ops.forEach(function (op, i) {
     var v = op && typeof op === 'object' && str_(op.action) === 'settings_save' ? op.values : null;
-    if (v && typeof v === 'object' && (str_(v.staff_source) !== '' || has_(v, 'staff_ref_employees') || has_(v, 'staff_ref_positions'))) {
+    if (v && typeof v === 'object' && (has_(v, 'staff_source') || has_(v, 'staff_ref_employees') || has_(v, 'staff_ref_positions'))) {
       held.push({ at: i, op_id: op.op_id !== undefined ? op.op_id : null });
     } else keep.push(op);
   });
@@ -426,7 +555,7 @@ function batchUnhold_(res, held) {
   if (!held.length || !res || !res.ok || !Array.isArray(res.results)) return;
   held.forEach(function (x) {
     res.results.splice(x.at, 0, { op_id: x.op_id, ok: false, error: 'BAD_REQUEST',
-      message: 'Довідник персоналу підключають окремим запитом, не в пакеті' });
+      message: 'Довідник персоналу підключають і відключають окремим запитом, не в пакеті' });
   });
 }
 
@@ -443,34 +572,51 @@ function errOut_(code, message) {
   return { ok: false, error: code, message: message || LinesCore.ERR_MSG[code] || code };
 }
 
-/* PIN керівника: обмеження невдалих спроб через CacheService. Повтор того самого невірного PIN
-   (напр. планшет зі старим PIN) рахується один раз; підбір — кожна нова спроба. */
+/* Аварійний PIN власника: обмеження невдалих спроб через CacheService — ADMIN_FAILS_PER_DEVICE з одного пристрою й
+   ADMIN_FAILS_GLOBAL з усіх за 10 хвилин; ADMIN_FAILS_LONG РІЗНИХ невірних PIN за 6 годин — пауза до кінця вікна
+   (лист керівникам — lockAlert_, зняти — unlockLogins). Повтор того самого невірного PIN (напр. вкладка зі старим
+   PIN) рахується один раз.
+   PIN порівнюється лише під блокуванням скрипту (pinLock_): перевірка лічильників, порівняння й запис невдалої
+   спроби — одна неподільна дія, тож одночасні запити не перевіряють здогади «пачкою» повз лічильник. Блокування
+   зайняте довше LOGIN_LOCK_MS — PIN не перевіряється зовсім (busy → LOCKED: «спробуйте ще раз»). Особистий вхід
+   керівника (токен) блокування не потребує — так і працює «Керівництво» щодня.
+   → {admin, limited — PIN зараз не перевіряється, busy, failed, locked — до коли пауза (мс), якщо почалася зараз} */
 function adminAuth_(req, props) {
   var given = str_(req.admin);
   if (!given) return { admin: false, limited: false };
-  var cache = CacheService.getScriptCache();
-  var dk = 'fl_adm_' + LinesCore.sha256('dev:' + str_(req.device)).slice(0, 32), gk = 'fl_adm_all';
-  var d = failGet_(cache, dk), g = failGet_(cache, gk);
-  if (d.n >= ADMIN_FAILS_PER_DEVICE || g.n >= ADMIN_FAILS_GLOBAL) return { admin: false, limited: true };
-  var pin = str_(props.getProperty('ADMIN_PIN'));
-  if (pin && safeEq_(given, pin)) return { admin: true, limited: false };
-  var h = LinesCore.sha256('pin:' + given).slice(0, 16);
-  if (d.last !== h) {
+  var lk = pinLock_();
+  if (!lk) return { admin: false, limited: true, busy: true };
+  try {
+    var cache = CacheService.getScriptCache();
+    var K = { dev: 'fl_adm_' + LinesCore.sha256('dev:' + str_(req.device).slice(0, 120)).slice(0, 32), all: 'fl_adm_all', long: 'fl_adm_long' };
+    if (failGet_(cache, K.long, LOCK_WINDOW_SEC).n >= ADMIN_FAILS_LONG) return { admin: false, limited: true };
+    var d = failGet_(cache, K.dev);
+    if (d.n >= ADMIN_FAILS_PER_DEVICE || failGet_(cache, K.all).n >= ADMIN_FAILS_GLOBAL) return { admin: false, limited: true };
+    var pin = str_(props.getProperty('ADMIN_PIN'));
+    if (pin && safeEq_(given, pin)) return { admin: true, limited: false };
+    var h = LinesCore.sha256('pin:' + given.slice(0, 64)).slice(0, 16), out = { admin: false, limited: false, failed: true };
+    if (d.last === h) return out;
     d.last = h;
-    failBump_(cache, dk, d);
-    failBump_(cache, gk, g);
+    failBump_(cache, K.dev, d);
+    failBump_(cache, K.all, failGet_(cache, K.all));
+    var until = longBump_(cache, K.long, h, ADMIN_FAILS_LONG);
+    if (until) out.locked = until;
+    return out;
+  } finally {
+    lk.releaseLock();
   }
-  return { admin: false, limited: false, failed: true };
 }
-function failGet_(cache, key) {
-  var o = null, now = Date.now();
+/* лічильник невдалих спроб: {n — скільки, t — початок вікна (мс), last — відбиток останньої спроби}; win — довжина
+   вікна, с (типово ADMIN_WINDOW_SEC). Вікно минуло або запису немає — новий лічильник */
+function failGet_(cache, key, win) {
+  var o = null, now = Date.now(), ms = (win || ADMIN_WINDOW_SEC) * 1000;
   try { var raw = cache.get(key); o = raw ? JSON.parse(raw) : null; } catch (e) { o = null; }
-  if (!o || typeof o.n !== 'number' || typeof o.t !== 'number' || now - o.t >= ADMIN_WINDOW_SEC * 1000) return { n: 0, t: now, last: '' };
+  if (!o || typeof o.n !== 'number' || typeof o.t !== 'number' || now - o.t >= ms) return { n: 0, t: now, last: '' };
   return o;
 }
-function failBump_(cache, key, o) {
+function failBump_(cache, key, o, win) {
   o.n++;
-  var left = Math.max(1, Math.ceil((o.t + ADMIN_WINDOW_SEC * 1000 - Date.now()) / 1000));
+  var left = Math.max(1, Math.ceil((o.t + (win || ADMIN_WINDOW_SEC) * 1000 - Date.now()) / 1000));
   try { cache.put(key, JSON.stringify(o), left); } catch (e) { /* кеш недоступний — без обмеження */ }
 }
 
@@ -1801,11 +1947,14 @@ function connectStaffRef(address) {
     if (!store.sheet_('settings')) return { ok: false, message: 'Спершу виконайте «' + MENU_TITLE + ' → Початкове налаштування».' };
     var S = app.settings();
     S.staff_source = adr;
-    var ref;
+    var ref, alertTo = app.recipients('digest');
     try { ref = readStaffRef_(S); } catch (e) { return { ok: false, error: 'BAD_REQUEST', message: 'Довідник не підключено. ' + errText_(e) }; }
     var res = store.lock(function () {
       var x = saveWithRef_(store, env, app, { staff_source: adr }, ref, { admin: true, device: 'меню таблиці' }, '');
-      if (x && x.ok) staffNoteSafe_(store, app);
+      if (x && x.ok) {
+        staffNoteSafe_(store, app);
+        refAlert_(store, app, { mode: 'on', by: 'меню таблиці (власник або редактор таблиці)', also: alertTo, device: 'меню таблиці', sum: x.staff_sync });
+      }
       return x;
     });
     if (!res || !res.ok) return { ok: false, error: res && res.error, message: 'Довідник не підключено. ' + ((res && res.message) || '') };
@@ -1830,6 +1979,26 @@ function syncStaffNow() {
       return { ok: false, error: er.error, message: 'Персонал не оновлено. ' + er.message };
     }
     return { ok: true, staff_sync: syncBrief_(sum), message: 'Персонал оновлено з довідника.\n' + syncText_(sum), log: sum.note };
+  });
+}
+
+/* меню: Зняти паузи входу — обнулити лічильники невірних PIN: «довгі» паузи людей, загальні лічильники та аварійний
+   PIN власника. Лічильники «людина + пристрій» і «пристрій» перелічити неможливо (у ключі — назва пристрою), але
+   вони й так живуть не довше 10 хвилин */
+function unlockLogins() {
+  return menu_('Паузи входу', function () {
+    var store = new SheetStore(), keys = ['fl_lg_all', 'fl_lg_long', 'fl_lk_n', 'fl_adm_all', 'fl_adm_long', 'fl_ref_n'], n = 0;
+    if (store.sheet_('staff')) {
+      store.all('staff').forEach(function (r) {
+        var id = LinesCore.util.toStr(LinesCore.norm('staff', r).id);
+        if (id) { keys.push(loginKeys_(id, '').staff); n++; }
+      });
+    }
+    CacheService.getScriptCache().removeAll(keys);
+    return { ok: true, staff: n, message: 'Паузи входу знято: PIN працівників і аварійний PIN власника знову перевіряються.\n\n' +
+      'Пауза на окремому планшеті (після ' + LOGIN_FAILS_PER_DEVICE + ' невірних PIN поспіль) минає сама за ' +
+      Math.round(ADMIN_WINDOW_SEC / 60) + ' хвилин.\n\nЯкщо PIN хтось підбирав — змініть токен доступу планшетів ' +
+      '(властивість скрипту API_TOKEN) і PIN людей, яких це стосувалося.' };
   });
 }
 
@@ -1956,6 +2125,7 @@ function onOpen(e) {
       .addSeparator()
       .addItem('Підключити довідник персоналу', 'connectStaffRef')
       .addItem('Оновити персонал з довідника', 'syncStaffNow')
+      .addItem('Зняти паузи входу', 'unlockLogins')
       .addSeparator()
       .addItem('Надіслати звіт зараз', 'sendDigestNow')
       .addItem('Перевірити строки ТО зараз', 'checkDueNow')

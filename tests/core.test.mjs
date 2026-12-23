@@ -3200,6 +3200,9 @@ function authFixture(nowIso = '2026-09-15T05:00:00Z', extraEnv = {}) {
   config(f);
   f.login = (staff_id, pin, extra = {}) => f.call('login', { staff_id, pin, ...extra });
   f.token = (staff_id, pin) => f.ok(f.login(staff_id, pin)).token;
+  // вхід у «Керівництво» — окремий запит (scope: 'admin'): лише його токен дає права керівника
+  f.adminLogin = (staff_id, pin, extra = {}) => f.call('login', { staff_id, pin, scope: 'admin', ...extra });
+  f.adminToken = (staff_id, pin) => f.ok(f.adminLogin(staff_id, pin)).token;
   return f;
 }
 
@@ -3326,9 +3329,14 @@ describe('v1.2: hmac і токени входу', () => {
     const f = authFixture('2026-09-15T05:00:00Z');
     f.save('staff', { id: 'B1', name: 'Керівник зміни', role: 'manager', pin: '7777' });
     f.setting({ operator_session_hours: 2 });
-    const r = f.ok(f.login('B1', '7777'));
+    const r = f.ok(f.adminLogin('B1', '7777'));
     assert.equal(r.exp, '2026-09-15T07:00:00.000Z');
     assert.equal(r.admin, true);
+    // токен входу в «Керівництво» діє щонайбільше 8 годин, хоч би якою довгою була зміна
+    f.setting({ operator_session_hours: 14 });
+    assert.equal(f.ok(f.adminLogin('B1', '7777')).exp, '2026-09-15T13:00:00.000Z');
+    assert.equal(f.ok(f.login('B1', '7777')).exp, '2026-09-15T19:00:00.000Z');
+    f.setting({ operator_session_hours: 2 });
     assert.deepEqual(f.app.actor({ op_token: r.token }), { staff_id: 'B1', name: 'Керівник зміни', level: 'pin', use: true, admin: true });
     f.setNow('2026-09-15T07:00:00Z');
     assert.equal(f.call('admin_check', { op_token: r.token }).ok, true, 'рівно в момент закінчення ще діє');
@@ -3375,7 +3383,8 @@ describe('v1.2: вхід працівника (login)', () => {
     runMatrix(f, 'S1', 'S2', '1234');
     f.setting({ pin_policy: 'if_set' });
     const r = f.ok(f.login('S1', '1234'));
-    assert.deepEqual(Object.keys(r).sort(), ['admin', 'caps', 'exp', 'level', 'ok', 'staff', 'token']);
+    assert.deepEqual(Object.keys(r).sort(), ['admin', 'caps', 'exp', 'level', 'ok', 'scope', 'staff', 'token']);
+    assert.equal(r.scope, 'use');
     assert.deepEqual(r.caps, { use: true, admin: false });
     assert.equal(r.admin, false);
     assert.deepEqual(r.staff, { id: 'S1', name: 'Олена', short_name: '', position: '', department: '', role: 'operator', line_ids: ['L1'],
@@ -3409,7 +3418,9 @@ describe('v1.2: вхід працівника (login)', () => {
     const r = f.ok(f.login('EMP-0001', '1234'));
     assert.equal(r.level, 'pin');
     assert.deepEqual(r.caps, { use: true, admin: true }, 'shift.master — працювати, line.admin — керувати');
-    assert.equal(r.admin, true);
+    assert.equal(r.admin, false, 'звичайний вхід (на лінії) прав керівника не дає');
+    const m = f.ok(f.adminLogin('EMP-0001', '1234'));
+    assert.deepEqual([m.admin, m.scope, m.level, f.app.verifyToken(m.token).level], [true, 'admin', 'pin', 'admin']);
     assert.deepEqual(r.staff, { id: 'EMP-0001', name: 'Яворська Зоя Ігорівна', short_name: 'Яворська З. І.', position: 'Начальник зміни',
       department: 'Виробництво', role: 'manager', line_ids: [], has_pin: true, can_use: true, can_admin: true, active: true, sort: 1001 });
     assert.equal(outcome(f.login('EMP-0002', '0427')), 'pin', 'PIN із нулем на початку');
@@ -3471,8 +3482,23 @@ describe('v1.2: права керівника — особистий вхід і
     const f = authFixture();
     f.save('staff', { id: 'B1', name: 'Керівник із PIN', role: 'manager', pin: '7777' });
     f.save('staff', { id: 'B2', name: 'Керівник без PIN', role: 'manager' });
-    const boss = f.ok(f.login('B1', '7777')), noPin = f.ok(f.login('B2')), oper = f.ok(f.login('S1', '1234'));
+    const boss = f.ok(f.adminLogin('B1', '7777')), noPin = f.ok(f.login('B2')), oper = f.ok(f.login('S1', '1234'));
     assert.deepEqual([boss.admin, noPin.admin, oper.admin], [true, false, false]);
+    // вхід у «Керівництво» — окремий (scope: 'admin'). Той самий керівник, увійшовши на лінію (хоч і з PIN), прав не
+    // отримує: такий токен лежить на планшеті до кінця зміни й потрапляє в чергу записів
+    const onLine = f.ok(f.login('B1', '7777'));
+    assert.deepEqual([onLine.admin, onLine.level, onLine.scope, onLine.caps.admin], [false, 'pin', 'use', true]);
+    assert.equal(f.call('admin_check', { op_token: onLine.token }).error, 'ADMIN_REQUIRED');
+    assert.equal(f.app.actor({ op_token: onLine.token }).admin, false);
+    assert.equal(f.call('save', { table: 'lines', row: { id: 'L7', name: 'Лінія 7' }, op_token: onLine.token }).error, 'ADMIN_REQUIRED');
+    assert.equal(f.ok(f.call('bootstrap', { op_token: onLine.token })).admin, false);
+    assert.equal(f.adminLogin('B2').error, 'PIN_NOT_SET', 'керівник без PIN у «Керівництво» не ввійде');
+    assert.equal(f.adminLogin('B1').error, 'PIN_REQUIRED');
+    assert.equal(f.adminLogin('B1', '0000').error, 'BAD_PIN');
+    const no = f.adminLogin('S1', '1234');
+    assert.deepEqual([no.error, no.message], ['NO_ACCESS', 'Немає прав керівника — зверніться до власника таблиці']);
+    // записи керівника з токеном «Керівництва» підтверджено так само, як із PIN
+    assert.equal(f.ok(f.call('event', { id: 'adm-e', line_id: 'L2', state: 'run', staff_id: 'B1', op_token: boss.token })).event.auth, 'pin');
     assert.equal(noPin.caps.admin, true, 'роль є, але без PIN «Керівництво» не відкривається');
     assert.equal(f.call('admin_check', { op_token: boss.token }).ok, true);
     assert.equal(f.call('admin_check', { op_token: noPin.token }).error, 'ADMIN_REQUIRED');
@@ -3502,7 +3528,8 @@ describe('v1.2: права керівника — особистий вхід і
     // політика off: PIN не питають, але введений — перевіряють, тож керівник увійти може
     f.setting({ pin_policy: 'off' });
     assert.equal(f.ok(f.login('B1')).admin, false);
-    assert.equal(f.ok(f.login('B1', '7777')).admin, true);
+    assert.equal(f.ok(f.adminLogin('B1', '7777')).admin, true);
+    assert.equal(f.adminLogin('B1').error, 'PIN_REQUIRED', 'у «Керівництво» — завжди з PIN');
     assert.equal(f.login('B1', '0000').error, 'BAD_PIN');
     // роль забрали — той самий токен прав уже не дає; вимкнули — не діє зовсім
     f.save('staff', { id: 'B1', role: 'operator' });
@@ -3523,6 +3550,7 @@ describe('v1.2: права керівника — особистий вхід і
     assert.equal(r.admin, false);
     assert.equal(f.call('admin_check', { op_token: r.token }).error, 'ADMIN_REQUIRED');
     assert.equal(f.app.actor({ op_token: r.token }).admin, false);
+    assert.equal(f.call('login', { staff_id: 'B1', pin: '7777', scope: 'admin' }).error, 'NO_ACCESS', 'вхід у «Керівництво» без секрету хоста неможливий');
     assert.equal(f.admin('admin_check').ok, true);
     // підтвердження особи в записах працює і з типовим секретом
     assert.equal(f.ok(f.call('event', { id: 'e1', line_id: 'L1', state: 'run', staff_id: 'B1', op_token: r.token })).event.auth, 'pin');
@@ -3533,7 +3561,7 @@ describe('v1.2: права керівника — особистий вхід і
 
   test('довідник: роль забрали — після синхронізації той самий токен більше не відкриває «Керівництво»', () => {
     const f = refFixture();
-    const r = f.ok(f.login('EMP-0006', '2468'));
+    const r = f.ok(f.adminLogin('EMP-0006', '2468'));
     assert.equal(r.admin, true);
     assert.equal(f.call('admin_check', { op_token: r.token }).ok, true);
     assert.equal(f.ok(f.call('notices', { op_token: r.token })).notices.length, 0);
@@ -3543,13 +3571,14 @@ describe('v1.2: права керівника — особистий вхід і
     assert.equal(f.person('EMP-0006').roles, 'mech.use');
     assert.equal(f.call('admin_check', { op_token: r.token }).error, 'ADMIN_REQUIRED');
     assert.deepEqual(f.app.actor({ op_token: r.token }), { staff_id: 'EMP-0006', name: 'Гайовий Тарас Ількович', level: 'pin', use: true, admin: false });
-    assert.equal(f.ok(f.login('EMP-0006', '2468')).admin, false);
+    assert.equal(f.adminLogin('EMP-0006', '2468').error, 'NO_ACCESS');
+    assert.equal(f.ok(f.login('EMP-0006', '2468')).caps.use, true, 'на лінії працює далі');
     // звільнили — токен не діє зовсім, записи з ним — «немає в списку»… але запис приймається
     f.ok(f.sync(refBook({ people: people.map((p) => (p.emp_id === 'EMP-0006' ? { ...p, 'статус': 'dismissed' } : p)) })));
     assert.equal(f.app.actor({ op_token: r.token }), null);
     assert.equal(f.login('EMP-0006', '2468').error, 'NOT_FOUND');
     // керівник керує й за списком посад (ID посади в roles_admin), а зміна списку діє одразу
-    const z = f.ok(f.login('EMP-0001', '1234'));
+    const z = f.ok(f.adminLogin('EMP-0001', '1234'));
     assert.equal(f.call('admin_check', { op_token: z.token }).ok, true);
     f.setting({ roles_admin: 'mech.admin' });
     assert.equal(f.call('admin_check', { op_token: z.token }).error, 'ADMIN_REQUIRED');
@@ -3560,7 +3589,7 @@ describe('v1.2: права керівника — особистий вхід і
   test('пакет: права — від запиту пакета; власний токен операції — лише для підтвердження особи', () => {
     const f = authFixture();
     f.save('staff', { id: 'B1', name: 'Керівник', role: 'manager', pin: '7777' });
-    const boss = f.token('B1', '7777'), oper = f.token('S1', '1234');
+    const boss = f.adminToken('B1', '7777'), oper = f.token('S1', '1234');
     const ops = [
       { op_id: 1, action: 'save', table: 'lines', row: { id: 'LB', name: 'Лінія з пакета' }, op_token: boss },
       { op_id: 2, action: 'event', id: 'pe1', line_id: 'L1', state: 'run', staff_id: 'S1', op_token: oper }
@@ -3633,10 +3662,14 @@ describe('v1.2: підтвердження особи в записах (auth)',
     assert.equal(f.row('events', 'e3').auth, 'unverified');
     assert.ok(!JSON.stringify(f.store).includes(pinTok));
     assert.equal(findKeys(JSON.parse(JSON.stringify(f.store)), ['op_token', 'auth_hint']).length, 0);
-    // вимкнений працівник без токена — «немає в списку»; з токеном, виданим до вимкнення, — як підтверджено тоді
+    // вимкнений працівник — «немає в списку»: і без токена, і з токеном, виданим до вимкнення (він ще не скінчився)
     f.ok(f.admin('remove', { table: 'staff', id: 'S2' }));
     assert.equal(f.ok(f.call('event', { id: 'x1', line_id: 'L2', state: 'run', staff_id: 'S2' })).event.auth, 'unknown');
-    assert.equal(f.ok(f.call('event', { id: 'x2', line_id: 'L2', state: 'stop', staff_id: 'S2', op_token: noneTok })).event.auth, 'none');
+    assert.equal(f.ok(f.call('event', { id: 'x2', line_id: 'L2', state: 'stop', staff_id: 'S2', op_token: noneTok })).event.auth, 'unknown');
+    assert.equal(f.ok(f.call('work', { id: 'x3', ts: '2026-09-15T05:30:00Z', line_id: 'L1', work_type: 'lube', title: 'Змащення', staff_id: 'S2', op_token: noneTok })).work.auth,
+      'unknown', 'і запис «заднім числом» у строк токена — теж');
+    f.ok(f.admin('remove', { table: 'staff', id: 'S1' }));
+    assert.equal(f.ok(f.call('event', { id: 'x4', line_id: 'L2', state: 'run', staff_id: 'S1', op_token: pinTok })).event.auth, 'unknown', 'PIN-токен вимкненого — так само');
     // запис через це ніколи не відхиляється — навіть із найдивнішими полями
     for (const [i, odd] of [{ op_token: {} }, { op_token: ['a'] }, { op_token: 'x'.repeat(10000) }, { staff_id: { a: 1 } }, { auth_hint: 5 }].entries()) {
       assert.equal(f.ok(f.call('event', { id: 'odd' + i, line_id: 'L2', state: i % 2 ? 'run' : 'off', ...odd })).ok, true);
@@ -3681,7 +3714,7 @@ describe('v1.2: підтвердження особи в записах (auth)',
     assert.equal(f.ok(f.call('event', { id: 'on1', ts: '2026-09-16T09:00:00Z', line_id: 'L2', state: 'stop', staff_id: 'S1', op_token: later })).event.auth, 'pin');
   });
 
-  test('чек-лист: подія й показники успадковують його підтвердження; повтор зберігає записане', () => {
+  test('чек-лист: подія й показники успадковують його підтвердження; повтор не змінює записаного, а нове підтверджує сам', () => {
     const f = authFixture('2026-09-15T05:00:00Z');
     const tok = f.token('S1', '1234');
     const body = { id: 'c1', ts: '2026-09-15T05:10:00Z', line_id: 'L1', occasion: 'end', staff_id: 'S1', operator: 'Олена',
@@ -3705,11 +3738,34 @@ describe('v1.2: підтвердження особи в записах (auth)',
     // повтор із токеном не «покращує» вже записане
     const off2 = f.ok(f.call('checklist', { ...body, id: 'c2', ts: '2026-09-15T05:30:00Z', op_token: tok, readings: [{ meter_id: 'M2', value: 7 }], then_event: { state: 'run' } }));
     assert.deepEqual([off2.duplicate, off2.check.auth, off2.event.auth], [true, 'offline', 'offline']);
-    // частковий збій: чек-лист записано, події ще немає — повтор створює подію з підтвердженням чек-листа
-    f.ok(f.call('checklist', { ...body, id: 'c3', ts: '2026-09-15T05:40:00Z', op_token: tok, readings: [], then_event: null }));
-    const fixed = f.ok(f.call('checklist', { ...body, id: 'c3', ts: '2026-09-15T05:40:00Z', readings: [], then_event: { state: 'off' } }));
-    assert.equal(fixed.duplicate, true);
-    assert.equal(fixed.event.auth, 'pin', 'подія успадкувала «PIN» збереженого чек-листа, хоч у повторі токена не було');
+    // частковий збій: чек-лист записано, події ще немає — повтор тієї самої операції (з тим самим токеном) дописує подію
+    const part = (id, min) => ({ ...body, id, ts: `2026-09-15T05:${min}:00Z`, readings: [], then_event: null });
+    f.ok(f.call('checklist', { ...part('c3', 40), op_token: tok }));
+    const fixed = f.ok(f.call('checklist', { ...part('c3', 40), op_token: tok, then_event: { state: 'off' } }));
+    assert.deepEqual([fixed.duplicate, fixed.event.auth, fixed.event.staff_id], [true, 'pin', 'S1']);
+    // АТАКА: хтось знає ID чужого чек-листа, підтвердженого PIN, і «повторює» його з новою подією чи показником —
+    // записане не змінюється, а дописане отримує підтвердження САМОГО повтору, не збереженого чек-листа
+    f.ok(f.call('checklist', { ...part('c4', 41), op_token: tok }));
+    const forged = f.ok(f.call('checklist', { ...part('c4', 41), then_event: { state: 'run' }, readings: [{ meter_id: 'M2', value: 130 }] }));
+    assert.deepEqual([forged.duplicate, forged.check.auth, forged.event.auth, forged.readings[0].auth], [true, 'pin', 'unverified', 'unverified'], 'повтор без токена');
+    assert.equal(f.row('events', 'c4-e').auth, 'unverified');
+    f.ok(f.call('checklist', { ...part('c5', 42), op_token: tok }));
+    const other = f.ok(f.call('checklist', { ...part('c5', 42), staff_id: 'S2', operator: 'Віктор', op_token: f.token('S2'), then_event: { state: 'off' } }));
+    assert.deepEqual([other.duplicate, other.event.auth, other.event.staff_id, other.event.operator], [true, 'unverified', 'S1', 'Олена'],
+      'повтор від іншої людини (хоч і з її чинним токеном): подія лишається за автором чек-листа, але не підтверджена');
+    f.ok(f.call('checklist', { ...part('c6', 43), op_token: tok }));
+    const stolen = f.ok(f.call('checklist', { ...part('c6', 43), op_token: f.token('S2'), then_event: { state: 'run' } }));
+    assert.equal(stolen.event.auth, 'unverified', 'чужий токен під іменем автора');
+    f.ok(f.call('checklist', { ...part('c7', 44), op_token: tok }));
+    const offl = f.ok(f.call('checklist', { ...part('c7', 44), auth_hint: 'offline', then_event: { state: 'off' } }));
+    assert.equal(offl.event.auth, 'offline');
+    // робота з показником лічильника: так само
+    const wk = { id: 'wd1', ts: '2026-09-15T05:45:00Z', line_id: 'L1', work_type: 'lube', title: 'Змащення', staff_id: 'S1' };
+    f.ok(f.call('work', { ...wk, op_token: tok }));
+    const wdup = f.ok(f.call('work', { ...wk, meter_id: 'M1', meter_value: 5100 }));
+    assert.deepEqual([wdup.duplicate, wdup.work.auth, wdup.reading.auth], [true, 'pin', 'unverified']);
+    f.ok(f.call('work', { ...wk, id: 'wd2', op_token: tok }));
+    assert.equal(f.ok(f.call('work', { ...wk, id: 'wd2', op_token: tok, meter_id: 'M1', meter_value: 5200 })).reading.auth, 'pin', 'чесний повтор із тим самим токеном');
     // подія, робота й показник: повтор теж лишає записане
     for (const [action, key, p] of [['event', 'event', { id: 'd1', line_id: 'L2', state: 'run' }], ['work', 'work', { id: 'd2', line_id: 'L2', work_type: 'clean' }],
       ['reading', 'reading', { id: 'd3', meter_id: 'M2', value: 3 }]]) {
@@ -3719,22 +3775,74 @@ describe('v1.2: підтвердження особи в записах (auth)',
     }
   });
 
-  test('запис із чинним токеном не читає «Персонал» (у Google-таблиці це окреме читання аркуша на кожен запис)', () => {
+  test('запис звіряє автора зі списком «Персонал» — одне читання аркуша на запит (і на весь пакет)', () => {
     const f = authFixture('2026-09-15T05:00:00Z');
     const tok = f.token('S1', '1234');
     const reads = [], all = f.store.all.bind(f.store);
     f.store.all = (t) => { reads.push(t); return all(t); };
+    const staffReads = () => { const n = reads.filter((t) => t === 'staff').length; reads.length = 0; return n; };
     const ts = '2026-09-15T05:00:10Z';
     assert.equal(f.ok(f.call('event', { id: 'e1', ts, line_id: 'L1', state: 'run', staff_id: 'S1', op_token: tok })).event.auth, 'pin');
+    assert.equal(staffReads(), 1, 'подія');
     assert.equal(f.ok(f.call('checklist', { id: 'c1', ts, line_id: 'L1', occasion: 'end', answers: [{ item_id: 'I6', value: 'ok' }], staff_id: 'S1', op_token: tok,
       readings: [{ meter_id: 'M2', value: 5 }], then_event: { state: 'off' } })).check.auth, 'pin');
-    assert.equal(f.ok(f.call('reading', { id: 'r1', ts, meter_id: 'M2', value: 1, staff_id: 'S1', op_token: tok })).reading.auth, 'pin');
-    const b = f.ok(f.call('batch', { ops: [{ op_id: 1, action: 'event', id: 'e2', ts, line_id: 'L2', state: 'run', staff_id: 'S1', op_token: tok }] }));
-    assert.equal(b.results[0].data.event.auth, 'pin');
-    assert.ok(!reads.includes('staff'), 'токен підтверджує особу сам — список людей не потрібен');
-    // без токена ядро мусить перевірити, чи є людина в списку
-    f.ok(f.call('event', { id: 'e3', ts, line_id: 'L2', state: 'stop', staff_id: 'S1' }));
-    assert.ok(reads.includes('staff'));
+    assert.equal(staffReads(), 1, 'чек-лист із показником і подією');
+    const b = f.ok(f.call('batch', { ops: [1, 2, 3, 4].map((n) => ({ op_id: n, action: 'event', id: 'b' + n, ts: new Date(ms(ts) + n * 60e3).toISOString(),
+      line_id: 'L2', state: n % 2 ? 'run' : 'stop', staff_id: n > 2 ? 'S2' : 'S1', op_token: tok })) }));
+    assert.deepEqual(b.results.map((x) => x.data.event.auth), ['pin', 'pin', 'unverified', 'unverified']);
+    assert.equal(staffReads(), 4, 'пакет із чотирьох записів: раз на запис (сам аркуш SheetStore читає один раз на запит)');
+  });
+
+  test('імʼя автора запису — зі списку персоналу, а не з тексту клієнта (під своїм PIN не підпишешся чужим іменем)', () => {
+    const f = authFixture('2026-09-15T05:00:00Z');
+    const tok = f.token('S1', '1234');
+    const who = { staff_id: 'S1', op_token: tok, operator: 'Віктор' };                    // свій вхід, чуже імʼя
+    const ts = '2026-09-15T05:10:00Z';
+    const ev = f.ok(f.call('event', { id: 'e1', ts, line_id: 'L2', state: 'run', ...who })).event;
+    assert.deepEqual([ev.operator, ev.staff_id, ev.auth], ['Олена', 'S1', 'pin']);
+    const ch = f.ok(f.call('checklist', { id: 'c1', ts, line_id: 'L1', occasion: 'end', answers: [{ item_id: 'I6', value: 'ok' }], ...who,
+      readings: [{ meter_id: 'M2', value: 5 }], then_event: { state: 'off' } }));
+    assert.deepEqual([ch.check.operator, ch.event.operator, ch.readings[0].operator], ['Олена', 'Олена', 'Олена']);
+    assert.equal(f.ok(f.call('reading', { id: 'r1', ts, meter_id: 'M2', value: 6, ...who })).reading.operator, 'Олена');
+    assert.equal(f.ok(f.call('event', { id: 'e2', ts: '2026-09-15T05:11:00Z', line_id: 'L2', state: 'stop', staff_id: 'S1', op_token: tok })).event.operator, 'Олена', 'і без тексту');
+    assert.ok(!JSON.stringify(f.store.all('events')).includes('Віктор'));
+    // людини з таким ID немає — лишається текст клієнта, а позначка каже «немає в списку»
+    const x = f.ok(f.call('event', { id: 'e3', ts: '2026-09-15T05:12:00Z', line_id: 'L2', state: 'run', staff_id: 'NOPE', operator: 'Підрядник Іван' })).event;
+    assert.deepEqual([x.operator, x.auth], ['Підрядник Іван', 'unknown']);
+    assert.equal(f.ok(f.call('event', { id: 'e4', ts: '2026-09-15T05:13:00Z', line_id: 'L2', state: 'stop', operator: '  Хтось  ' })).event.operator, 'Хтось');
+    // вимкнений працівник: імʼя — його (зі списку), позначка — «немає в списку»
+    f.ok(f.admin('remove', { table: 'staff', id: 'S2' }));
+    const y = f.ok(f.call('event', { id: 'e5', ts: '2026-09-15T05:14:00Z', line_id: 'L2', state: 'run', staff_id: 'S2', operator: 'Олена' })).event;
+    assert.deepEqual([y.operator, y.auth], ['Віктор', 'unknown']);
+  });
+
+  test('токен входу без PIN перестає підтверджувати записи, щойно людині задали PIN; токен іншого режиму — «немає в списку»', () => {
+    const f = authFixture('2026-09-15T05:00:00Z');
+    const noneTok = f.token('S2'), pinTok = f.token('S1', '1234');
+    let n = 0;
+    const auth = (who) => f.ok(f.call('event', { id: 'k' + (++n), ts: new Date(ms('2026-09-15T05:01:00Z') + n * 60e3).toISOString(), line_id: 'L2',
+      state: n % 2 ? 'run' : 'stop', ...who })).event.auth;
+    f.setNow('2026-09-15T06:00:00Z');
+    assert.equal(auth({ staff_id: 'S2', op_token: noneTok }), 'none');
+    f.save('staff', { id: 'S2', pin: '4321' });                                         // людині задали PIN
+    assert.equal(auth({ staff_id: 'S2', op_token: noneTok }), 'unverified', 'старий вхід без PIN більше не підтверджує');
+    assert.equal(auth({ staff_id: 'S2', op_token: f.token('S2', '4321') }), 'pin', 'новий вхід — із PIN');
+    f.setting({ pin_policy: 'off' });                                                   // PIN не питають — вхід без PIN знову повноцінний
+    assert.equal(auth({ staff_id: 'S2', op_token: noneTok }), 'none');
+    f.setting({ pin_policy: 'if_set' });
+    // підключили довідник: люди, заведені вручну, більше не діють — і їхні ще чинні токени теж
+    f.setting({ staff_source: REF_URL });
+    f.ok(f.admin('staff_sync', { _ref: refBook() }));
+    assert.equal(auth({ staff_id: 'S1', op_token: pinTok }), 'unknown');
+    const refTok = f.token('EMP-0002', '0427');
+    assert.equal(auth({ staff_id: 'EMP-0002', op_token: refTok }), 'pin');
+    // звільнили в довіднику: токен ще не скінчився, але записи вже «немає в списку»
+    f.ok(f.admin('staff_sync', { _ref: refBook({ people: PEOPLE.map((p) => (p.emp_id === 'EMP-0002' ? { ...p, 'статус': 'звільнений' } : p)) }) }));
+    assert.equal(auth({ staff_id: 'EMP-0002', op_token: refTok }), 'unknown');
+    // довідник відключили: ручні рядки знову діють, а токен людини з довідника — ні
+    f.setting({ staff_source: '' });
+    assert.equal(auth({ staff_id: 'S1', op_token: pinTok }), 'pin');
+    assert.equal(auth({ staff_id: 'EMP-0001', op_token: 'x' }), 'unknown');
   });
 
   test('пакет: кожна операція — зі своїм токеном', () => {
@@ -3764,8 +3872,8 @@ describe('v1.2: підтвердження особи в записах (auth)',
     const base = { ts: '2026-09-15T05:10:00Z', line_id: 'L1', work_type: 'repair', title: 'Заміна датчика', staff_id: 'S1', op_token: tok };
     let w = f.ok(f.call('work', { ...base, id: 'w1', performer_id: 'S2' })).work;
     assert.deepEqual([w.performer, w.performer_id, w.staff_id, w.auth], ['Віктор', 'S2', 'S1', 'pin'], 'імʼя виконавця — зі списку персоналу');
-    w = f.ok(f.call('work', { ...base, id: 'w2', performer_id: 'S2', performer: 'Віктор П.' })).work;
-    assert.deepEqual([w.performer, w.performer_id], ['Віктор П.', 'S2'], 'надісланий текст зберігається як є');
+    w = f.ok(f.call('work', { ...base, id: 'w2', performer_id: 'S2', performer: 'Хтось Інший' })).work;
+    assert.deepEqual([w.performer, w.performer_id], ['Віктор', 'S2'], 'з ID діє імʼя зі списку, а не надісланий текст');
     w = f.ok(f.call('work', { ...base, id: 'w3', performer: 'Підрядник', performer_id: 'NOPE' })).work;
     assert.deepEqual([w.performer, w.performer_id, w.auth], ['Підрядник', '', 'pin'], 'невідомий ID не зберігається, але запис приймається');
     w = f.ok(f.call('work', { ...base, id: 'w4' })).work;
@@ -3804,7 +3912,7 @@ describe('v1.2: анулювання — хто анулював (void_by)', () 
   test('керівник за особистим входом — на імʼя; аварійний PIN — «PIN власника»; повторне анулювання нічого не змінює', () => {
     const f = authFixture('2026-09-15T05:00:00Z');
     f.save('staff', { id: 'B1', name: 'Марта Керівник', role: 'manager', pin: '7777' });
-    const boss = f.token('B1', '7777'), oper = f.token('S1', '1234');
+    const boss = f.adminToken('B1', '7777'), oper = f.token('S1', '1234');
     f.ev('e1', '2026-09-15T05:00:00Z', 'run');
     f.ev('e2', '2026-09-15T05:10:00Z', 'stop');
     f.ok(f.call('work', { id: 'w1', ts: '2026-09-15T05:20:00Z', line_id: 'L1', work_type: 'repair', meter_id: 'M1', meter_value: 50 }));
@@ -3835,11 +3943,13 @@ describe('v1.2: синхронізація персоналу з довідни�
     const f = refFixture('2026-09-15T05:00:00Z');
     const sum = f.summary;
     assert.deepEqual({ ...sum, issues: undefined, note: undefined }, { ok: true, total: 9, active: 8, added: 8, updated: 0, deactivated: 0,
-      with_pin: 5, can_use: 6, can_admin: 2, issues: undefined, issues_total: 1, synced_at: '2026-09-15T05:00:00.000Z', note: undefined });
-    assert.equal(sum.note, 'Оновлено 15.09.2026 08:00. Активних працівників: 8, з PIN: 5. Додано: 8, змінено: 0, вимкнено: 0. Зауважень: 1.');
-    assert.deepEqual(sum.issues.map((x) => [x.emp_id, x.name, x.problem]), [['EMP-0003', 'Ґудзик Єва Андріївна', 'bad_pin']]);
-    assert.match(sum.issues[0].text, /4–8 цифр/);
-    assert.match(sum.issues[0].text, /нуль на початку/);
+      with_pin: 6, can_use: 6, can_admin: 2, issues: undefined, issues_total: 1, synced_at: '2026-09-15T05:00:00.000Z', note: undefined });
+    assert.equal(sum.note, 'Оновлено 15.09.2026 08:00. Активних працівників: 8, з PIN: 6. Додано: 8, змінено: 0, вимкнено: 0. Зауважень: 1.');
+    assert.deepEqual(sum.issues.map((x) => [x.emp_id, x.name, x.problem]), [['EMP-0003', 'Ґудзик Єва Андріївна', 'pin_padded']]);
+    assert.match(sum.issues[0].text, /коротшим за 4 цифри/);
+    assert.match(sum.issues[0].text, /нулі на початку відновлено/);
+    assert.match(sum.issues[0].text, /«Звичайний текст»/);
+    assert.ok(!/427/.test(sum.issues[0].text), 'самого PIN у зауваженні немає');
     // звільненого, якого тут ніколи не було, не додано; ручні рядки не чіпано
     assert.deepEqual(f.rows('staff').map((x) => x.id), ['S1', 'S2', 'EMP-0001', 'EMP-0002', 'EMP-0003', 'EMP-0004', 'EMP-0005', 'EMP-0006', 'EMP-0007', 'EMP-0009']);
     const z = f.person('EMP-0001');
@@ -3858,8 +3968,10 @@ describe('v1.2: синхронізація персоналу з довідни�
     // порядок: посада в довіднику × 1000 + місце за абеткою (ґ після г, ї після і)
     assert.deepEqual(f.rows('staff').filter((x) => x.source === 'ref').sort((a, b) => a.sort - b.sort).map((x) => [x.sort, x.name.split(' ')[0]]),
       [[1001, 'Яворська'], [2001, 'Абрамчук'], [2002, 'Ґудзик'], [2003, 'Їжакевич'], [3001, 'Щербина'], [4001, 'Гайовий'], [5001, 'Єрмоленко'], [7001, 'Чумак']]);
-    // PIN: число з клітинки, текст із нулем; «427» — без PIN; у «Персонал» — лише хеші
-    assert.deepEqual(['EMP-0001', 'EMP-0002', 'EMP-0003', 'EMP-0004', 'EMP-0005'].map((id) => !!f.person(id).pin_hash), [true, true, false, false, true]);
+    // PIN: число з клітинки, текст із нулем; число «427» (у клітинці загубився нуль) — це «0427»; у «Персонал» — лише хеші
+    assert.deepEqual(['EMP-0001', 'EMP-0002', 'EMP-0003', 'EMP-0004', 'EMP-0005'].map((id) => !!f.person(id).pin_hash), [true, true, true, false, true]);
+    assert.equal(f.ok(f.login('EMP-0003', '0427')).level, 'pin');
+    assert.equal(f.login('EMP-0003').error, 'PIN_REQUIRED', 'людина з «коротким» PIN не лишається зовсім без PIN');
     assert.ok(f.rows('staff').filter((x) => x.source === 'ref').every((x) => x.pin === '' && (x.pin_hash === '' || /^[0-9a-f]{64}$/.test(x.pin_hash))));
     // налаштування: час і підсумок останнього оновлення
     const S = f.app.settings();
@@ -3874,7 +3986,7 @@ describe('v1.2: синхронізація персоналу з довідни�
     const stored = f.store.all('staff').filter((r) => r.source === 'Довідник');
     assert.equal(stored.length, 8);
     const hashes = stored.map((r) => r.pin_hash).filter(Boolean);
-    assert.equal(hashes.length, 5);
+    assert.equal(hashes.length, 6);
     const dump = (JSON.stringify(stored) + JSON.stringify(f.store.all('settings')) + JSON.stringify(f.summary) +
       JSON.stringify(f.ok(f.admin('bootstrap'))) + JSON.stringify(f.ok(f.call('bootstrap')))).replace(/[0-9a-f]{64}/g, '<хеш>');
     for (const secret of ['пароль-EMP', '+380 00', 'родич', '1990-01-01', '2020-03-02', 'emp-0001', 'ручне', '1234', '0427', '5678', '2468', '1357', '9999']) {
@@ -3887,12 +3999,19 @@ describe('v1.2: синхронізація персоналу з довідни�
       emp('EMP-0103', 'Тестовий Три', 'POS-002', { PIN: 77.5 }), emp('EMP-0104', 'Тестовий Чотири', 'POS-002', { PIN: new Date('2026-01-02T00:00:00Z') }),
       emp('EMP-0105', 'Тестовий Пʼять', 'POS-002', { PIN: true }), emp('EMP-0106', 'Тестовий Шість', 'POS-002', { PIN: '   ' }),
       emp('EMP-0107', 'Тестовий Сім', 'POS-002', { PIN: "'0042" }), emp('EMP-0108', 'Тестовий Вісім', 'POS-002', { PIN: 12345678 }),
-      emp('EMP-0109', 'Тестовий Девʼять', 'POS-002', { PIN: 0 }), emp('EMP-0110', 'Тестовий Десять', 'POS-002', { PIN: '12 34' })];
+      emp('EMP-0109', 'Тестовий Девʼять', 'POS-002', { PIN: 0 }), emp('EMP-0110', 'Тестовий Десять', 'POS-002', { PIN: '12 34' }),
+      emp('EMP-0111', 'Тестовий Одинадцять', 'POS-002', { PIN: -1234 }), emp('EMP-0112', 'Тестовий Дванадцять', 'POS-002', { PIN: 7 }),
+      emp('EMP-0113', 'Тестовий Тринадцять', 'POS-002', { PIN: '427' }), emp('EMP-0114', 'Тестовий Чотирнадцять', 'POS-002', { PIN: 1e21 })];
     const sum = f.ok(f.sync(refBook({ people })));
     assert.deepEqual(sum.issues.filter((x) => x.problem === 'bad_pin').map((x) => x.emp_id),
-      ['EMP-0101', 'EMP-0102', 'EMP-0103', 'EMP-0104', 'EMP-0105', 'EMP-0109', 'EMP-0110']);
+      ['EMP-0101', 'EMP-0102', 'EMP-0103', 'EMP-0104', 'EMP-0105', 'EMP-0110', 'EMP-0111', 'EMP-0113', 'EMP-0114']);
+    // число, коротше за 4 цифри, — це PIN із нулями на початку, які «зʼїла» клітинка (текст «427» — ні: його так і ввели)
+    assert.deepEqual(sum.issues.filter((x) => x.problem === 'pin_padded').map((x) => x.emp_id), ['EMP-0109', 'EMP-0112']);
+    assert.equal(f.ok(f.login('EMP-0109', '0000')).level, 'pin');
+    assert.equal(f.ok(f.login('EMP-0112', '0007')).level, 'pin');
+    assert.equal(f.login('EMP-0112', '7').error, 'BAD_PIN');
     const text = JSON.stringify(sum) + JSON.stringify(f.app.settings());
-    for (const v of ['12ab56', '123456789', '77.5', '2026-01-02', '12 34']) assert.ok(!text.includes(v), 'PIN у зауваженнях: ' + v);
+    for (const v of ['12ab56', '123456789', '77.5', '2026-01-02', '12 34', '-1234', '0007', '1e+21']) assert.ok(!text.includes(v), 'PIN у зауваженнях: ' + v);
     assert.deepEqual(['EMP-0106', 'EMP-0107', 'EMP-0108'].map((id) => !!f.person(id).pin_hash), [false, true, true], 'порожній — без PIN; з апострофом і 8 цифр — добрі');
     assert.equal(f.ok(f.login('EMP-0107', '0042')).level, 'pin');
     assert.equal(f.ok(f.login('EMP-0108', '12345678')).level, 'pin');
@@ -4005,7 +4124,7 @@ describe('v1.2: синхронізація персоналу з довідни�
     f.setNow('2026-09-15T06:00:00Z');
     let sum = f.ok(f.sync());
     assert.deepEqual([sum.added, sum.updated, sum.deactivated], [0, 0, 0]);
-    assert.match(sum.note, /^Оновлено 15\.09\.2026 09:00\. Активних працівників: 8, з PIN: 5\. Змін немає\. Зауважень: 1\.$/);
+    assert.match(sum.note, /^Оновлено 15\.09\.2026 09:00\. Активних працівників: 8, з PIN: 6\. Змін немає\. Зауважень: 1\.$/);
     assert.deepEqual(writes, ['update:settings:2'], 'лише час і підсумок оновлення');
     assert.equal(isoOf(f.person('EMP-0001').synced), '2026-09-15T05:00:00.000Z', '«Оновлено з довідника» — коли рядок востаннє змінився');
     // зміни в довіднику
@@ -4016,13 +4135,15 @@ describe('v1.2: синхронізація персоналу з довідни�
         : p.emp_id === 'EMP-0005' ? { ...p, 'статус': 'звільнений' }
           : p.emp_id === 'EMP-0003' ? { ...p, PIN: '0427' } : p)).concat([emp('EMP-0010', 'Бабенко Олег Ігорович', 'POS-002', { PIN: 1111 })]);
     sum = f.ok(f.sync(refBook({ people })));
-    assert.deepEqual([sum.total, sum.active, sum.added, sum.updated, sum.deactivated, sum.with_pin], [9, 7, 1, 2, 2, 6]);
-    assert.equal(sum.note, 'Оновлено 15.09.2026 10:00. Активних працівників: 7, з PIN: 6. Додано: 1, змінено: 2, вимкнено: 2.');
+    // EMP-0003: «427» числом і «0427» текстом — той самий PIN, це не зміна
+    assert.deepEqual([sum.total, sum.active, sum.added, sum.updated, sum.deactivated, sum.with_pin], [9, 7, 1, 1, 2, 6]);
+    assert.equal(sum.note, 'Оновлено 15.09.2026 10:00. Активних працівників: 7, з PIN: 6. Додано: 1, змінено: 1, вимкнено: 2.');
     const p2 = f.person('EMP-0002');
     assert.deepEqual([p2.name, p2.line_ids, isoOf(p2.synced)], ['Абрамчук-Вільна Ілля Юрійович', ['L1'], '2026-09-15T07:00:00.000Z'], '«Лінії» збережено');
     assert.equal(f.login('EMP-0002', '0427').error, 'BAD_PIN', 'PIN змінили в довіднику');
     assert.equal(f.ok(f.login('EMP-0002', '8642')).level, 'pin');
-    assert.equal(f.ok(f.login('EMP-0003', '0427')).level, 'pin', 'нуль повернули — PIN запрацював');
+    assert.equal(f.ok(f.login('EMP-0003', '0427')).level, 'pin');
+    assert.equal(isoOf(f.person('EMP-0003').synced), '2026-09-15T05:00:00.000Z');
     // звільнений і той, кого в довіднику вже немає: рядок лишається вимкненим, без хеша PIN і email
     for (const id of ['EMP-0004', 'EMP-0005']) {
       const x = f.person(id);
@@ -4042,6 +4163,69 @@ describe('v1.2: синхронізація персоналу з довідни�
     f.store.update('staff', [{ id: 'EMP-0002', roles: 'admin line.admin', pin: '1234' }]);
     sum = f.ok(f.sync(refBook({ people })));
     assert.deepEqual([f.person('EMP-0002').roles, f.person('EMP-0002').pin], ['line.use', '']);
+  });
+
+  test('зміна самого лише PIN — «тиха»: діє одразу, але підсумок синхронізації й час рядка її не видають', () => {
+    // інакше керівник (або той, хто заволодів його входом) перевіряв би здогади про чужий PIN: підставляє довідник із
+    // PIN-здогадом і дивиться, чи «змінено: 0» — в обхід обмежень на спроби входу
+    const f = refFixture('2026-09-15T05:00:00Z');
+    const withPin = (id, pin) => refBook({ people: PEOPLE.map((p) => (p.emp_id === id ? { ...p, PIN: pin } : p)) });
+    const quiet = (r) => [r.added, r.updated, r.deactivated, r.with_pin, r.issues_total, r.note.replace(/^Оновлено [^.]+\.[^.]+\.\d+ \d+:\d+\. /, '')];
+    f.setNow('2026-09-15T06:00:00Z');
+    const same = quiet(f.ok(f.sync()));                                                  // нічого не змінилося
+    assert.deepEqual(same, [0, 0, 0, 6, 1, 'Активних працівників: 8, з PIN: 6. Змін немає. Зауважень: 1.']);
+    const stamp = () => JSON.stringify(f.rows('staff').map((x) => [x.id, isoOf(x.synced), x.sort, x.active]));
+    const before = stamp(), hash = f.person('EMP-0002').pin_hash;
+    f.setNow('2026-09-15T07:00:00Z');
+    const guess = quiet(f.ok(f.sync(withPin('EMP-0002', '9999'))));                      // «здогад» не збігся з PIN людини
+    assert.deepEqual(guess, same, 'відповідь така сама, як коли PIN збігається');
+    assert.equal(stamp(), before, '«Оновлено з довідника» теж не змінюється');
+    assert.notEqual(f.person('EMP-0002').pin_hash, hash, 'але новий PIN записано');
+    assert.equal(f.login('EMP-0002', '0427').error, 'BAD_PIN');
+    assert.equal(f.ok(f.login('EMP-0002', '9999')).level, 'pin');
+    // PIN прибрали / задали вперше — кількість «з PIN» це показує (вона й так видна в списку людей), «змінено» — ні
+    const cleared = f.ok(f.sync(withPin('EMP-0002', '')));
+    assert.deepEqual([cleared.updated, cleared.with_pin], [0, 5]);
+    assert.equal(f.ok(f.login('EMP-0002')).level, 'none');
+    // PIN разом з іншою зміною — звичайна зміна
+    const both = f.ok(f.sync(refBook({ people: PEOPLE.map((p) => (p.emp_id === 'EMP-0002' ? { ...p, PIN: '2222', 'ПІБ повне': 'Абрамчук Ілля Ю.' } : p)) })));
+    assert.equal(both.updated, 1);
+    assert.equal(isoOf(f.person('EMP-0002').synced), '2026-09-15T07:00:00.000Z');
+  });
+
+  test('стовпець PIN зник із довідника: чинні PIN лишаються (зауваження), нові люди — без PIN; порожній стовпець — PIN знято', () => {
+    const f = refFixture('2026-09-15T05:00:00Z');
+    const noCol = EMP_HEAD.map((h) => (h === 'PIN' ? 'ПІН (старий)' : h));               // стовпець перейменували
+    const people = PEOPLE.concat([emp('EMP-0010', 'Бабенко Олег Ігорович', 'POS-002', { PIN: 1111 })])
+      .map((p) => (p.emp_id === 'EMP-0005' ? { ...p, 'статус': 'звільнений' } : p));
+    const sum = f.ok(f.sync(refBook({ people, empHead: noCol })));
+    assert.deepEqual([sum.added, sum.deactivated, sum.with_pin], [1, 1, 5]);
+    assert.deepEqual(sum.issues.filter((x) => x.problem === 'no_pin_column').map((x) => [x.emp_id, x.name]), [['', 'Довідник']]);
+    assert.match(sum.issues.find((x) => x.problem === 'no_pin_column').text, /немає стовпця «PIN» — діють PIN, отримані раніше/);
+    assert.equal(f.ok(f.login('EMP-0001', '1234')).level, 'pin', 'PIN не зник разом зі стовпцем');
+    assert.equal(f.login('EMP-0001').error, 'PIN_REQUIRED');
+    assert.equal(f.ok(f.login('EMP-0010')).level, 'none', 'нова людина — без PIN, доки стовпець не повернуть');
+    assert.equal(f.person('EMP-0005').pin_hash, '', 'звільненому хеш не лишається');
+    // стовпець повернули — усе як у довіднику
+    const back = f.ok(f.sync(refBook({ people })));
+    assert.equal(back.issues.some((x) => x.problem === 'no_pin_column'), false);
+    assert.equal(f.ok(f.login('EMP-0010', '1111')).level, 'pin');
+    // стовпець Є, але клітинки порожні — це вже свідоме рішення: PIN знято
+    const empty = f.ok(f.sync(refBook({ people: people.map((p) => ({ ...p, PIN: '' })) })));
+    assert.equal(empty.with_pin, 0);
+    assert.equal(f.ok(f.login('EMP-0001')).level, 'none');
+    // перше підключення до довідника без стовпця PIN — не помилка й без зауваження (PIN там просто не ведуть)
+    const g = authFixture();
+    g.setting({ staff_source: REF_URL });
+    const first = g.ok(g.admin('staff_sync', { _ref: refBook({ empHead: noCol }) }));
+    assert.deepEqual([first.with_pin, first.issues.some((x) => x.problem === 'no_pin_column')], [0, false]);
+    // назви стовпця: «PIN», «ПІН», «PIN-код»
+    for (const name of ['пін', 'PIN-код', 'Пін  Код']) {
+      const h = authFixture();
+      h.setting({ staff_source: REF_URL });
+      h.ok(h.admin('staff_sync', { _ref: refBook({ empHead: EMP_HEAD.map((x) => (x === 'PIN' ? name : x)), people: PEOPLE.map((p) => ({ ...p, [name]: p.PIN })) }) }));
+      assert.equal(h.ok(h.login('EMP-0001', '1234')).level, 'pin', name);
+    }
   });
 
   test('рядок, заведений вручну з тим самим ID, далі веде довідник («Лінії» лишаються)', () => {
@@ -4099,7 +4283,7 @@ describe('v1.2: синхронізація персоналу з довідни�
     for (const book of [nobody, refBook({ people: [] })]) {
       const r = f.sync(book);
       assert.equal(r.error, 'BAD_REQUEST');
-      assert.equal(r.message, 'У довіднику немає жодного активного працівника — синхронізацію скасовано');
+      assert.equal(r.message, 'У довіднику немає жодного активного працівника (перевірте стовпець «статус») — синхронізацію скасовано');
       assert.equal(JSON.stringify(f.store.all('staff')), before);
     }
     assert.equal(f.ok(f.login('EMP-0001', '1234')).level, 'pin', 'люди працюють далі');
@@ -4111,10 +4295,17 @@ describe('v1.2: синхронізація персоналу з довідни�
     assert.equal(f.login('EMP-0001', '1234').error, 'NOT_FOUND');
     // тепер активних тут немає — порожній довідник помилкою вже не є
     assert.equal(f.ok(f.sync(nobody)).active, 0);
-    // перша синхронізація з порожнім довідником — теж не помилка
+    // перша синхронізація з довідником без жодного активного — відмова: інакше на планшетах не лишилося б нікого
+    // (найчастіше це означає, що стовпець «статус» ведуть іншими словами)
     const g = authFixture();
     g.setting({ staff_source: REF_URL });
-    assert.deepEqual([g.ok(g.admin('staff_sync', { _ref: refBook({ people: [] }) })).total], [0]);
+    for (const book of [refBook({ people: [] }), refBook({ people: PEOPLE.map((p) => ({ ...p, 'статус': 'у штаті' })) })]) {
+      const r = g.admin('staff_sync', { _ref: book });
+      assert.equal(r.error, 'BAD_REQUEST');
+      assert.match(r.message, /жодного активного працівника \(перевірте стовпець «статус»\)/);
+    }
+    assert.equal(g.rows('staff').filter((x) => x.source === 'ref').length, 0);
+    assert.equal(g.ok(g.admin('staff_sync', { _ref: refBook({ people: [] }), force: true })).total, 0, 'свідомо (force) — можна');
   });
 
   test('дія staff_sync: довідник дає лише хост (req._ref); без нього й без підключеного довідника — відмова', () => {
@@ -4152,7 +4343,7 @@ describe('v1.2: синхронізація персоналу з довідни�
     assert.deepEqual(can('EMP-0007'), [false, true], 'лаборант керує за ID посади');
     assert.deepEqual(can('EMP-0001'), [false, false], 'shift.master / line.admin у списках уже немає');
     assert.equal(f.ok(f.login('EMP-0009')).caps.use, true);
-    assert.equal(f.ok(f.login('EMP-0007', '1357')).admin, true);
+    assert.equal(f.ok(f.adminLogin('EMP-0007', '1357')).admin, true);
     assert.deepEqual(f.ok(f.call('bootstrap')).staff.map((x) => x.id), ['EMP-0002', 'EMP-0003', 'EMP-0004', 'EMP-0005', 'EMP-0006', 'EMP-0007', 'EMP-0009']);
     // після синхронізації підсумок рахує за тими самими списками
     const sum = f.ok(f.sync());
@@ -4198,6 +4389,68 @@ describe('v1.2: синхронізація персоналу з довідни�
   });
 });
 
+describe('v1.2: листи безпеки — пауза входу й зміна довідника', () => {
+  test('lockNotice: людина, «у багатьох», «для всіх», аварійний PIN — без PIN у тексті; один ключ на чверть доби', () => {
+    const f = authFixture('2026-09-15T05:00:00Z');                                     // 08:00 за Києвом
+    f.setting({ manager_emails: 'boss@example.com' });
+    const until = new Date('2026-09-15T11:00:00Z');
+    const st = f.app.lockNotice({ what: 'staff', staff_id: 'S1', until, fails: 15, hours: 6, menu: 'Облік ліній' });
+    assert.deepEqual([st.kind, st.key, st.to, st.subject], ['security', 'lock:staff:2026-09-15:1', ['boss@example.com', 'olena@example.com'].slice(0, st.to.length),
+      'Вхід із PIN призупинено — Олена']);
+    assert.match(st.text, /15 різних невірних PIN за 6 год/);
+    assert.match(st.text, /Пауза до: 15\.09\.2026 14:00/);
+    assert.match(st.text, /«Не підтверджено»/);
+    assert.match(st.html, /Облік ліній → Зняти паузи входу/);
+    const many = f.app.lockNotice({ what: 'many', count: 4, fails: 15, hours: 6 });
+    assert.deepEqual([many.key, many.subject], ['lock:many:2026-09-15:1', 'Схоже на підбір PIN: вхід призупинено вже у 4 людей']);
+    const all = f.app.lockNotice({ what: 'all', until, fails: 80, hours: 6, menu: 'Облік ліній' });
+    assert.deepEqual([all.kind, all.key, all.subject], ['security', 'lock:all:2026-09-15:1', 'Перевірку PIN призупинено для всіх: забагато невірних PIN']);
+    assert.match(all.text, /80 різних невірних PIN за 6 год \(усі люди й планшети разом\)/);
+    assert.match(all.text, /лише аварійним PIN власника/);
+    assert.match(all.text, /токен доступу/);
+    const own = f.app.lockNotice({ what: 'owner', until, fails: 30, hours: 6 });
+    assert.deepEqual([own.key, own.subject], ['lock:owner:2026-09-15:1', 'Аварійний вхід призупинено: забагато невірних PIN власника']);
+    f.setNow('2026-09-15T10:30:00Z');                                                  // 13:30 — наступна чверть доби
+    assert.equal(f.app.lockNotice({ what: 'all', until }).key, 'lock:all:2026-09-15:2');
+    for (const n of [st, many, all, own]) assert.ok(!/1234|7777/.test(n.html + n.text), 'PIN у листі');
+    assert.equal(LABELS.notice_kind.security, 'Безпека входу');
+  });
+
+  test('refNotice: підключення й відключення довідника — хто, з якого пристрою, скільки людей; і колишнім отримувачам', () => {
+    const f = authFixture('2026-09-15T05:00:00Z');
+    f.setting({ manager_emails: 'boss@example.com' });
+    const before = f.app.recipients('digest');
+    f.setting({ staff_source: REF_URL });
+    const sum = f.ok(f.admin('staff_sync', { _ref: refBook() }));
+    const on = f.app.refNotice({ mode: 'on', by: 'Яворська Зоя Ігорівна (особистий вхід)', device: 'Планшет <1>', sum, also: before.concat(['old@example.com']) });
+    assert.deepEqual([on.kind, on.subject], ['security', 'Довідник персоналу підключено']);
+    assert.match(on.key, /^staffref:2026-09-15T05:00:00/);
+    // отримувачі: нинішні (адреси з налаштувань + люди з довідника за roles_notify) і ті, хто отримував листи до зміни
+    assert.deepEqual(on.to.slice().sort(), ['boss@example.com', 'old@example.com', 'olena@example.com', 'taras@example.com', 'zoya@example.com'].filter((e) => on.to.includes(e)));
+    assert.ok(on.to.includes('boss@example.com') && on.to.includes('old@example.com') && on.to.includes('zoya@example.com'));
+    assert.match(on.text, /Хто: Яворська Зоя Ігорівна \(особистий вхід\)/);
+    assert.match(on.text, /Пристрій: Планшет <1>/);
+    assert.match(on.text, /активних: 8, з PIN: 6, доступ до ліній: 6, до «Керівництва»: 2/);
+    assert.ok(on.text.includes(REF_URL));
+    assert.ok(on.html.includes('Планшет &lt;1&gt;') && !on.html.includes('Планшет <1>'), 'текст із запиту екрановано');
+    assert.match(on.text, /Якщо ви цього не робили/);
+    const off = f.app.refNotice({ mode: 'off', by: 'аварійний PIN власника', device: 'ПК' });
+    assert.equal(off.subject, 'Довідник персоналу відключено — персонал знову ведеться вручну');
+    assert.ok(!off.text.includes('Таблиця довідника'));
+    assert.match(off.text, /заведені вручну/);
+  });
+
+  test('settings_save: невідомий параметр — і тоді, коли його імʼя збігається з вбудованою властивістю обʼєкта', () => {
+    const f = authFixture();
+    for (const key of ['constructor', 'toString', 'hasOwnProperty', 'valueOf', '__defineGetter__', 'щось']) {
+      const r = f.admin('settings_save', { values: { [key]: 'x' } });
+      assert.deepEqual([r.error, r.message], ['BAD_REQUEST', 'Невідомий параметр: ' + key], key);
+    }
+    assert.equal(f.admin('settings_save', { values: JSON.parse('{"__proto__": {"company": "X"}}') }).error, 'BAD_REQUEST');
+    assert.ok(!f.store.all('settings').some((r) => ['constructor', 'toString', '__proto__'].includes(r.key)));
+  });
+});
+
 describe('v1.2: «Персонал» — правила редагування, схема, налаштування', () => {
   test('схема «Персонал»: нові стовпці, «Роль в обліку» замість «Посада», службові й секретні стовпці', () => {
     const cols = SCHEMA.staff.cols;
@@ -4227,7 +4480,7 @@ describe('v1.2: «Персонал» — правила редагування, 
     assert.equal(norm('staff', { id: 'S1', position: 'Контроль якості' }).role, 'qa');
     const f = authFixture();
     f.store.insert('staff', [{ id: 'OLD1', name: 'Давній керівник', position: 'Керівник', pin: '4321', email: 'old-boss@example.com' }]);
-    const r = f.ok(f.login('OLD1', '4321'));
+    const r = f.ok(f.adminLogin('OLD1', '4321'));
     assert.deepEqual([r.staff.role, r.staff.position, r.caps.admin, r.admin], ['manager', 'Керівник', true, true]);
     assert.deepEqual(f.app.recipients('digest'), ['old-boss@example.com'], 'і листи керівнику йдуть, як раніше');
     // змінили текст посади — роль не губиться: тепер вона записана явно
@@ -4235,7 +4488,7 @@ describe('v1.2: «Персонал» — правила редагування, 
     const edited = f.save('staff', { id: 'OLD1', position: 'Начальник виробництва' });
     assert.deepEqual([edited.position, edited.role, edited.can_admin], ['Начальник виробництва', 'manager', true]);
     assert.equal(f.store.all('staff').find((x) => x.id === 'OLD1').role, 'Керівник');
-    assert.equal(f.ok(f.login('OLD1', '4321')).admin, true);
+    assert.equal(f.ok(f.adminLogin('OLD1', '4321')).admin, true);
     // збережено в застосунку з іншою роллю — діє вона
     f.save('staff', { id: 'OLD1', role: 'operator' });
     assert.equal(f.ok(f.login('OLD1', '4321')).caps.admin, false);
@@ -4385,7 +4638,7 @@ describe('v1.2: «Персонал» — правила редагування, 
     const g = refFixture('2026-09-15T05:00:00Z', refBook({ people }));
     assert.equal(g.ok(g.login('EMP-0001', '90817263')).level, 'pin');
     scan(g, ['90817263', '70615243']);
-    assert.equal(g.rows('staff').filter((x) => x.pin_hash).length, 5);
+    assert.equal(g.rows('staff').filter((x) => x.pin_hash).length, 6);
     // вхід: у відповіді — токен, але не PIN і не хеш
     const r = g.ok(g.login('EMP-0002', '70615243'));
     assert.deepEqual(findKeys(r, ['pin', 'pin_hash', 'secret']), []);
@@ -4593,8 +4846,9 @@ describe('v1.2: демо-дані — вхід і підтвердження о�
 
   test('демо-PIN діють через login: оператор 1111, керівник 1234; решта — без PIN', () => {
     const { app } = seedApp();
-    const login = (staff_id, pin) => app.handle({ action: 'login', staff_id, pin }, {});
-    const olena = login('S1', '1111'), maryna = login('S7', '1234');
+    const login = (staff_id, pin, scope) => app.handle({ action: 'login', staff_id, pin, scope }, {});
+    const olena = login('S1', '1111'), maryna = login('S7', '1234', 'admin');
+    assert.deepEqual([login('S7', '1234').level, login('S7', '1234').admin, login('S1', '1111', 'admin').error], ['pin', false, 'NO_ACCESS']);
     assert.deepEqual([olena.level, olena.admin, olena.staff.name, olena.staff.position], ['pin', false, 'Олена Коваленко', 'Оператор лінії фасування']);
     assert.deepEqual([maryna.level, maryna.admin, maryna.staff.name, maryna.caps.admin], ['pin', true, 'Марина Кравченко', true]);
     assert.equal(app.handle({ action: 'admin_check', op_token: maryna.token }, {}).ok, true);
@@ -4703,8 +4957,9 @@ describe('v1.2: демо-сервер (local-store.js)', () => {
     const igor = await D.call('login', { staff_id: 'S2' });
     assert.equal(igor.level, 'none');
     // керівник: особистий вхід із PIN або аварійний PIN; токен оператора прав не дає
-    const maryna = await D.call('login', { staff_id: 'S7', pin: '1234' });
+    const maryna = await D.call('login', { staff_id: 'S7', pin: '1234', scope: 'admin' });
     assert.equal(maryna.admin, true);
+    assert.equal((await D.call('admin_check', { op_token: (await D.call('login', { staff_id: 'S7', pin: '1234' })).token })).error, 'ADMIN_REQUIRED');
     assert.equal((await D.call('admin_check', { op_token: maryna.token })).ok, true);
     assert.equal((await D.call('admin_check', { admin: '1234' })).ok, true);
     assert.equal((await D.call('admin_check', { admin: '4321' })).error, 'ADMIN_REQUIRED');
@@ -4779,7 +5034,7 @@ describe('v1.2: демо-сервер (local-store.js)', () => {
     assert.equal(boot.ok, true);
     assert.deepEqual(boot.staff.map((s) => [s.id, s.role, s.has_pin, s.can_admin]).filter((x) => x[2] || x[3]), [['S1', 'operator', true, false], ['S7', 'manager', true, true]]);
     assert.deepEqual([boot.settings.pin_policy, boot.settings.staff_ref], ['if_set', false]);
-    const maryna = await D.call('login', { staff_id: 'S7', pin: '1234' });
+    const maryna = await D.call('login', { staff_id: 'S7', pin: '1234', scope: 'admin' });
     assert.deepEqual([maryna.level, maryna.admin], ['pin', true]);
     assert.equal((await D.call('login', { staff_id: 'S1', pin: '1111' })).level, 'pin');
     await D.flush();

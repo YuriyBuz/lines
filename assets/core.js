@@ -16,6 +16,7 @@ var LinesCore = (function () {
   var FUTURE_SLACK = 2 * MIN;            // допуск на розбіжність годинників клієнта
   var MAX_BACKDATE = 45 * DAY;           // найдавніший час події / чек-листа / показника з клієнта
   var MAX_BACKDATE_WORK = 366 * DAY;     // робота може вноситися «заднім числом» до року
+  var ADMIN_TOKEN_HOURS = 8;             // найдовший строк токена входу в «Керівництво» (далі PIN питають знову)
   var ORDER_WINDOW = 45 * DAY;           // вікно пошуку опорної події для записів «із минулого»
   var ID_RE = /^[A-Za-z0-9_.:\-]{1,80}$/;
   var PIN_RE = /^\d{4,8}$/;
@@ -336,7 +337,7 @@ var LinesCore = (function () {
     work_status: { done: 'Виконано', open: 'Відкрито' },
     flag: { no_checklist: 'Запуск без чек-листа', no_end_checklist: 'Завершення без чек-листа', forced: 'Запуск попри зауваження' },
     due_status: { ok: 'У нормі', soon: 'Скоро', due: 'Потрібно виконати', none: 'Без інтервалу' },
-    notice_kind: { digest: 'Щоденний звіт', due: 'Настав строк ТО', checklist: 'Зауваження в чек-листі', repair: 'Ремонт / аварійна зупинка', test: 'Тест' },
+    notice_kind: { digest: 'Щоденний звіт', due: 'Настав строк ТО', checklist: 'Зауваження в чек-листі', repair: 'Ремонт / аварійна зупинка', security: 'Безпека входу', test: 'Тест' },
     notice_status: { sent: 'Надіслано', error: 'Помилка', preview: 'Демо: не надсилалося' },
     // як підтверджено особу автора запису (порожньо — запис, зроблений до появи підтвердження)
     auth: { pin: 'PIN', none: 'Без PIN', offline: 'Офлайн, PIN не перевірено', unverified: 'Не підтверджено', unknown: 'Немає в списку персоналу' },
@@ -1036,7 +1037,10 @@ var LinesCore = (function () {
       if (s.source === 'ref') return PIN_RE.test(pin) && safeEq(pinMac(s.id, pin), s.pin_hash);
       return safeEq(pin, s.pin);
     }
-    /* токен входу: t1|<id>|<видано, с>|<діє до, с>|<pin|none>|<підпис>; видає лише login */
+    /* токен входу: t1|<id>|<видано, с>|<діє до, с>|<pin|none|admin>|<підпис>; видає лише login.
+       pin / none — вхід на лінії (з PIN / без PIN): підтверджує авторство записів, прав керівника не дає ніколи —
+       такий токен лежить на планшеті до кінця зміни (і в черзі записів), навіть якщо людина — керівник;
+       admin — вхід у «Керівництво» (login зі scope: 'admin', лише з PIN): тільки він дає права керівника */
     function signToken(id, iat, exp, level) {
       var body = 't1|' + encodeURIComponent(id) + '|' + iat + '|' + exp + '|' + level;
       return body + '|' + hmac(env.secret, 'op|' + body).slice(0, 40);
@@ -1046,39 +1050,51 @@ var LinesCore = (function () {
       if (typeof tok !== 'string' || tok.length < 50 || tok.length > 600) return null;
       var a = tok.split('|');
       if (a.length !== 6 || a[0] !== 't1' || !/^\d{1,12}$/.test(a[2]) || !/^\d{1,12}$/.test(a[3]) ||
-          (a[4] !== 'pin' && a[4] !== 'none') || !/^[0-9a-f]{40}$/.test(a[5])) return null;
+          (a[4] !== 'pin' && a[4] !== 'none' && a[4] !== 'admin') || !/^[0-9a-f]{40}$/.test(a[5])) return null;
       if (!safeEq(a[5], hmac(env.secret, 'op|' + a.slice(0, 5).join('|')).slice(0, 40))) return null;
       var id = '';
       try { id = decodeURIComponent(a[1]); } catch (e) { return null; }
       return id ? { staff_id: id, iat: +a[2], exp: +a[3], level: a[4] } : null;
     }
     /* хто діє за токеном запиту (req.op_token): активний працівник чинного режиму з чинним токеном, або null.
-       admin — права керівника: потрібна роль І вхід саме з PIN; без секрету хоста (типовий відомий усім,
-       токен можна підробити) токен прав керівника не дає — лишається аварійний PIN власника */
+       admin — права керівника: потрібна роль І токен входу в «Керівництво» (рівень admin); без секрету хоста
+       (типовий відомий усім, токен можна підробити) токен прав керівника не дає — лишається аварійний PIN власника */
     function actorOf(req) {
       var tok = verifyToken(req && req.op_token);
       if (!tok || tok.exp * 1000 < nowD().getTime()) return null;
       var s = activePerson(tok.staff_id);
       if (!s) return null;
       var c = caps(s);
-      return { staff_id: s.id, name: s.name, level: tok.level, use: c.use, admin: c.admin && tok.level === 'pin' && env.ownSecret };
+      return { staff_id: s.id, name: s.name, level: tok.level === 'admin' ? 'pin' : tok.level, use: c.use,
+        admin: c.admin && tok.level === 'admin' && env.ownSecret };
     }
     /* як підтверджено особу автора запису (стовпець auth):
-       pin / none — токен цієї людини (вхід із PIN / без PIN); unknown — людини немає серед активних;
-       offline — планшет не мав зв'язку, PIN не перевірено; unverified — токена немає або він не діяв.
+       unknown — людини немає серед активних працівників чинного режиму (навіть якщо її токен ще не скінчився:
+       звільнений чи відключений від ліній не «підтверджує» записів); pin / none — токен цієї людини (вхід із PIN /
+       без PIN); offline — планшет не мав зв'язку, PIN не перевірено; unverified — токена немає або він не діяв.
        Токен діє, якщо вхід ще чинний на момент надходження (тоді час запису може бути будь-яким: роботу чи зупинку
-       вносять і «заднім числом»), або якщо вхід уже скінчився, але час запису потрапляє в строк токена
-       (від входу − 10 хв до закінчення) — так надходять записи з офлайн-черги.
-       Запис через це ніколи не відхиляється */
+       вносять і «заднім числом» — підтверджується, ХТО вніс запис, а не його час), або якщо вхід уже скінчився, але
+       час запису потрапляє в строк токена (від входу − 10 хв до закінчення) — так надходять записи з офлайн-черги.
+       Токен входу без PIN не діє, щойно людині задали PIN (і його питають): наступний запис планшет попросить
+       підтвердити. Запис через це ніколи не відхиляється */
     function authOf(p, ts) {
-      var sid = toStr(p.staff_id), tok = sid ? verifyToken(p.op_token) : null;
-      if (tok && tok.staff_id === sid) {
+      var sid = toStr(p.staff_id), s = sid ? activePerson(sid) : null;
+      if (!s) return 'unknown';
+      var tok = verifyToken(p.op_token);
+      if (tok && tok.staff_id === sid && !(tok.level === 'none' && hasPin(s) && settings().pin_policy !== 'off')) {
         var t = ts.getTime() / 1000;
-        if (nowD().getTime() / 1000 <= tok.exp || (t >= tok.iat - 600 && t <= tok.exp)) return tok.level;
+        if (nowD().getTime() / 1000 <= tok.exp || (t >= tok.iat - 600 && t <= tok.exp)) return tok.level === 'admin' ? 'pin' : tok.level;
       }
-      if (!sid || !activePerson(sid)) return 'unknown';
       return toStr(p.auth_hint) === 'offline' ? 'offline' : 'unverified';
     }
+    /* Повтор уже збереженого запису (та сама операція після збою): його похідні записи — показники, подію чек-листа —
+       підтверджує сам повторний запит, а не збережений запис. Інакше, знаючи ID чужого чек-листа, можна було б
+       дописати до нього подію з чужим іменем і позначкою «PIN» */
+    function dupAuth(p, dup) { return toStr(p.staff_id) === toStr(dup.staff_id) ? authOf(p, dup.ts) : 'unverified'; }
+    /* Імʼя автора запису: людина зі списку персоналу (staff_id) → її імʼя з «Персонал», а не текст від клієнта —
+       інакше під власним входом (і позначкою «PIN») запис можна було б підписати чужим іменем. ID, якого в списку
+       немає, — лишається текст клієнта (позначка такого запису — «Немає в списку персоналу») */
+    function whoName(p) { var s = isBlank(p.staff_id) ? null : person(p.staff_id); return s ? s.name : txt(p.operator, 120); }
     function publicStaff(s, admin) {
       var c = caps(s);
       var o = { id: s.id, name: s.name, short_name: s.short_name, position: s.position, department: s.department, role: s.role,
@@ -1093,15 +1109,25 @@ var LinesCore = (function () {
       if (!s) throw notFound('Вас немає в списку персоналу — оновіть дані на планшеті або зверніться до керівника');
       var c = caps(s);
       if (!c.use && !c.admin) throw AppError('NO_ACCESS');
-      var pin = isBlank(p.pin) ? '' : toStr(p.pin), level = 'none';
-      if (hasPin(s)) {
-        // PIN не питають лише за політики off; але введений PIN перевіряється завжди (вхід керівника)
+      var pin = isBlank(p.pin) ? '' : toStr(p.pin), level = 'none', hours = S.operator_session_hours;
+      var admin = toStr(p.scope) === 'admin';
+      if (admin) {
+        // вхід у «Керівництво»: права керівника, власний PIN (завжди, за будь-якої pin_policy) і свій секрет хоста
+        if (!c.admin || !env.ownSecret) throw AppError('NO_ACCESS', 'Немає прав керівника — зверніться до власника таблиці');
+        if (!hasPin(s)) throw AppError('PIN_NOT_SET');
+        if (!pin) throw AppError('PIN_REQUIRED');
+        if (!pinOk(s, pin)) throw AppError('BAD_PIN');
+        level = 'pin';
+        hours = Math.min(hours, ADMIN_TOKEN_HOURS);
+      } else if (hasPin(s)) {
+        // PIN не питають лише за політики off; але введений PIN перевіряється завжди
         if (pin) { if (!pinOk(s, pin)) throw AppError('BAD_PIN'); level = 'pin'; }
         else if (S.pin_policy !== 'off') throw AppError('PIN_REQUIRED');
       } else if (S.pin_policy === 'required') throw AppError('PIN_NOT_SET');
-      var iat = Math.floor(now.getTime() / 1000), exp = iat + Math.round(S.operator_session_hours * 3600);
-      return { ok: true, token: signToken(s.id, iat, exp, level), exp: new Date(exp * 1000), level: level,
-        staff: publicStaff(s, false), caps: c, admin: c.admin && level === 'pin' && env.ownSecret };
+      var iat = Math.floor(now.getTime() / 1000), exp = iat + Math.round(hours * 3600);
+      // admin у відповіді — «цей вхід дає права керівника»; can_admin — «людина може ввійти в „Керівництво“»
+      return { ok: true, token: signToken(s.id, iat, exp, admin ? 'admin' : level), exp: new Date(exp * 1000), level: level,
+        scope: admin ? 'admin' : 'use', staff: publicStaff(s, false), caps: c, admin: admin };
     }
 
     /* ---------- доступ до сховища ---------- */
@@ -2521,7 +2547,7 @@ var LinesCore = (function () {
       var ev = blank('events');
       assign(ev, {
         id: id, ts: ts, line_id: line.id, state: state, reason: txt(p.reason, 300), product: txt(p.product, 200),
-        operator: txt(p.operator, 120), staff_id: refId(p.staff_id), note: txt(p.note, 2000), ref_id: refId(p.ref_id),
+        operator: whoName(p), staff_id: refId(p.staff_id), note: txt(p.note, 2000), ref_id: refId(p.ref_id),
         device: dev(ctx, p), created: now, auth: auth === undefined ? authOf(p, ts) : auth, 'void': false
       });
       var fast = !line.cur_since || ts.getTime() >= line.cur_since.getTime();
@@ -2708,7 +2734,7 @@ var LinesCore = (function () {
           }
         });
         var chk = assign(blank('checks'), {
-          id: id, ts: ts, started: started, line_id: line.id, occasion: occ, operator: txt(p.operator, 120),
+          id: id, ts: ts, started: started, line_id: line.id, occasion: occ, operator: whoName(p),
           staff_id: refId(p.staff_id), product: txt(p.product, 200),
           result: missing > 0 || crit ? 'fail' : (failed + oor > 0 ? 'remarks' : 'ok'),
           total: items.length, failed: failed, out_of_range: oor, missing: missing, na: na, comment: txt(p.comment, 2000),
@@ -2720,12 +2746,13 @@ var LinesCore = (function () {
         res = { ok: true, check: chk };
         if (chk.result !== 'ok' && S.instant_checklist) res._notify = [noticeChecklist(line, chk, rows)];
       }
-      // показники й подія чек-листа — той самий автор: успадковують підтвердження особи збереженого чек-листа
-      var check = res.check;
+      // показники й подія чек-листа — той самий автор: успадковують підтвердження особи щойно збереженого чек-листа;
+      // у повторі — підтвердження самого повторного запиту (dupAuth)
+      var check = res.check, childAuth = dup ? dupAuth(p, dup) : check.auth;
       if (rds.length) {
         res.readings = rds.map(function (r) {
           return addReadingI({ id: r.id, ts: check.ts, meter_id: r.meter_id, value: r.value, mode: r.mode, reset: r.reset,
-            operator: check.operator, staff_id: check.staff_id, event_id: teId, note: r.note }, ctx, MAX_BACKDATE_WORK, check.auth).reading;
+            operator: check.operator, staff_id: check.staff_id, event_id: teId, note: r.note }, ctx, MAX_BACKDATE_WORK, childAuth).reading;
         });
       }
       if (skipped.length) res.readings_skipped = skipped;
@@ -2733,7 +2760,7 @@ var LinesCore = (function () {
         var er = addEventI({ id: teId, ts: isBlank(te.ts) ? check.ts : te.ts, line_id: line.id, state: teState,
           reason: te.reason, product: isBlank(te.product) ? check.product : te.product, operator: check.operator,
           staff_id: check.staff_id, note: te.note, ref_id: check.id,
-          forced: isTrue(p.forced) && check.result !== 'ok' }, ctx, check.auth);
+          forced: isTrue(p.forced) && check.result !== 'ok' }, ctx, childAuth);
         res.event = er.event;
         res.status = er.status;
         if (er._notify) res._notify = (res._notify || []).concat(er._notify);
@@ -2782,7 +2809,7 @@ var LinesCore = (function () {
         if (!dup.void) {
           if (meter && mv !== null) {
             rd.reading = addReadingI({ id: id + '-m', ts: dup.ts, meter_id: meter.id, value: mv, mode: 'abs', reset: mreset, operator: dup.performer,
-              staff_id: dup.staff_id, note: 'Показник під час роботи «' + dup.title + '»' }, ctx, MAX_BACKDATE_WORK, dup.auth).reading;
+              staff_id: dup.staff_id, note: 'Показник під час роботи «' + dup.title + '»' }, ctx, MAX_BACKDATE_WORK, dupAuth(p, dup)).reading;
           }
           var rl = rule ? find('rules', rule.id) : null;
           if (rl && dup.rule_id === rl.id && dup.status === 'done' && rl.last_work_id !== dup.id &&
@@ -2808,7 +2835,7 @@ var LinesCore = (function () {
         id: id, ts: ts, started: started, line_id: line.id, unit_id: unitId, work_type: wt, rule_id: rule ? rule.id : '',
         title: txt(p.title, 300) || (rule ? rule.title : label('work_type', wt)), description: txt(p.description, 4000),
         cause: txt(p.cause, 1000), parts: txt(p.parts, 1000), params: txt(p.params, 2000), product: txt(p.product, 200),
-        performer: txt(p.performer, 120) || (perf ? perf.name : ''), performer_id: perf ? perf.id : '',
+        performer: perf ? perf.name : txt(p.performer, 120), performer_id: perf ? perf.id : '',
         staff_id: refId(p.staff_id), duration_min: dur, downtime_min: down,
         hours_at: cumAt(line, ts), meter_at: meter ? (mv !== null ? mv : meterValueAt(meter, ts)) : mv,
         status: status, device: dev(ctx, p), created: now, auth: authOf(p, ts), 'void': false
@@ -2870,7 +2897,7 @@ var LinesCore = (function () {
       }
       var r = assign(blank('readings'), {
         id: id, ts: ts, meter_id: m.id, line_id: m.line_id, unit_id: m.unit_id, value: v, mode: mode,
-        operator: txt(p.operator, 120), staff_id: refId(p.staff_id), event_id: refId(p.event_id), note: txt(p.note, 1000),
+        operator: whoName(p), staff_id: refId(p.staff_id), event_id: refId(p.event_id), note: txt(p.note, 1000),
         reset: reset, device: dev(ctx, p), created: now, auth: auth === undefined ? authOf(p, ts) : auth, 'void': false
       });
       insertRows('readings', [r]);
@@ -3237,7 +3264,7 @@ var LinesCore = (function () {
       var cells = {}, key;
       for (key in vals) {
         if (!has(vals, key)) continue;
-        var meta = META_BY_KEY[key];
+        var meta = has(META_BY_KEY, key) ? META_BY_KEY[key] : null;
         if (!meta) throw bad('Невідомий параметр: ' + key);
         if (meta.service) throw bad('Параметр «' + key + '» заповнюється автоматично');
         cells[key] = settingCell(meta, validateSetting(meta, vals[key]));
@@ -3257,7 +3284,7 @@ var LinesCore = (function () {
        Решту стовпців довідника (телефони, дати, паролі …) ядро не читає взагалі */
     var EMP_HEAD = { emp_id: ['emp_id'], name: ['піб повне', 'піб', 'піб (працівника)'], status: ['статус'],
       short_name: ['піб короткий'], pos_id: ['pos_id'], position: ['посада'], department: ['підрозділ'],
-      email: ['email', 'e-mail'], pin: ['pin'], roles_add: ['ролі додатково'], roles_del: ['ролі відібрані'] };
+      email: ['email', 'e-mail'], pin: ['pin', 'пін', 'pin-код', 'пін-код', 'pin код', 'пін код'], roles_add: ['ролі додатково'], roles_del: ['ролі відібрані'] };
     var POS_HEAD = { pos_id: ['pos_id'], name: ['назва посади', 'посада'], department: ['підрозділ'], roles: ['ролі типові'] };
     var ACTIVE_RE = /^(active|активн.*|працює|так|true|1)$/;
     /* роль в обліку для показу — за текстом посади (у режимі довідника прав вона не дає) */
@@ -3277,13 +3304,21 @@ var LinesCore = (function () {
       if (typeof v === 'number') return isFinite(v) ? String(v) : '';
       return String(v).replace(/\s+/g, ' ').trim();
     }
-    /* PIN із клітинки довідника: 4–8 цифр (число — як є) → рядок; порожньо → ''; будь-що інше → null */
+    /* PIN із клітинки довідника: 4–8 цифр → рядок; порожньо → ''; будь-що інше → null. Число в клітинці (стовпець без
+       формату «Звичайний текст») втратило нулі на початку: 0427 → 427 — доповнюємо до 4 цифр. Мовчки лишити таку
+       людину без PIN гірше: за «if_set» вона входила б без PIN узагалі */
     function refPin(v) {
       if (v === null || v === undefined || v === '') return '';
-      var s = typeof v === 'number' && isFinite(v) ? String(v) : (typeof v === 'string' ? v.replace(/^\s*'\s*/, '').trim() : null);
+      var s = null;
+      if (typeof v === 'number') {
+        if (!isFinite(v) || v < 0 || Math.floor(v) !== v) return null;
+        s = String(v);
+        while (s.length < 4) s = '0' + s;
+      } else if (typeof v === 'string') s = v.replace(/^\s*'\s*/, '').trim();
       if (s === '') return '';
       return s !== null && PIN_RE.test(s) ? s : null;
     }
+    function pinPadded(v) { return typeof v === 'number' && isFinite(v) && v >= 0 && v < 1000 && Math.floor(v) === v; }
     /* аркуш довідника (масив рядків) → {cols: {поле: індекс стовпця або -1}, rows: рядки даних, first: номер першого
        з них на аркуші}. Рядок заголовків — перший із п'яти верхніх, де є стовпець key */
     function refSheet(rows, heads, key, need, sheet) {
@@ -3309,7 +3344,8 @@ var LinesCore = (function () {
        (хост читає їх сам і викликає під своїм блокуванням). З довідника беруться лише: emp_id, ПІБ, посада, підрозділ,
        статус, email, ролі та PIN — і PIN одразу стає ключованим хешем (сам він не зберігається й нікуди не потрапляє).
        Помилка довідника (немає стовпця, жодного активного) — BAD_REQUEST, «Персонал» не змінюється.
-       opts.force — прийняти довідник без жодного активного працівника */
+       opts.force — прийняти довідник без жодного активного працівника.
+       Зміна самого лише PIN у підсумку не видна (ні числом «змінено», ні часом рядка) — див. нижче */
     function importStaff(ref, opts) {
       try { return importStaffI(ref, opts || {}); } catch (e) {
         if (e && e.isAppError && e.code === 'BAD_REQUEST') { try { staffSyncFailed(e.message); } catch (x) { /* головне — сама помилка */ } }
@@ -3362,7 +3398,11 @@ var LinesCore = (function () {
           if (!has(del, t) && roles.indexOf(t) < 0) roles.push(t);
         });
         roles.sort();
-        var pin = refPin(cellOf(E, row, 'pin'));
+        var pinCell = cellOf(E, row, 'pin'), pin = refPin(pinCell);
+        if (pin && pinPadded(pinCell)) {
+          note1(mine, id, nm, 'pin_padded', 'PIN записано числом, коротшим за 4 цифри, — нулі на початку відновлено. ' +
+            'Задайте стовпцю PIN формат «Звичайний текст», щоб нулі не губилися');
+        }
         if (pin === null) {
           // значення PIN у зауваження не потрапляє
           note1(mine, id, nm, 'bad_pin', 'PIN має бути з 4–8 цифр (можливо, у клітинці загубився нуль на початку або є зайві символи) — поки що без PIN');
@@ -3382,14 +3422,30 @@ var LinesCore = (function () {
         people.push(o);
         if (active) issues = issues.concat(mine);
       });
-      var local = {}, localActive = 0, activeN = 0;
-      tbl('staff').forEach(function (s) { local['#' + s.id] = s; if (s.source === 'ref' && s.active) localActive++; });
+      var local = {}, activeN = 0, localRef = 0, localActive = 0, hadPins = 0;
+      tbl('staff').forEach(function (s) {
+        local['#' + s.id] = s;
+        if (s.source !== 'ref') return;
+        localRef++;
+        if (s.active) { localActive++; if (s.pin_hash) hadPins++; }
+      });
+      // Стовпець PIN зник із довідника (перейменували, видалили), а люди з PIN уже є: чинні PIN лишаються — інакше
+      // одна правка заголовка в довіднику мовчки зняла б PIN з усього підприємства. Нові люди — без PIN
+      var keepPins = E.cols.pin < 0 && hadPins > 0;
+      if (keepPins) {
+        note1(issues, '', 'Довідник', 'no_pin_column', 'У довіднику немає стовпця «PIN» — діють PIN, отримані раніше; нові люди працюють без PIN. ' +
+          'Поверніть стовпець (або вимкніть PIN параметром «pin_policy»)');
+      }
       people.forEach(function (p) {
         if (p.active) activeN++;
         // без ПІБ у довіднику лишається попереднє імʼя (або сам emp_id), щоб людина не зникла зі списку
         if (!p.has_name) p.name = has(local, '#' + p.id) && local['#' + p.id].name ? local['#' + p.id].name : p.id;
       });
-      if (!activeN && localActive && !opts.force) throw bad('У довіднику немає жодного активного працівника — синхронізацію скасовано');
+      // жодного активного в довіднику: не вимикаємо всіх одразу (зіпсований стовпець «статус») і не підключаємо довідник,
+      // з яким на планшетах не лишиться нікого (перше підключення). Коли тут і так усі вимкнені — це вже не помилка
+      if (!activeN && !opts.force && (localActive || !localRef)) {
+        throw bad('У довіднику немає жодного активного працівника (перевірте стовпець «статус») — синхронізацію скасовано');
+      }
       // порядок у списках: посади — як у довіднику, у межах посади — за абеткою
       var rank = 0, lastPos = null;
       people.slice().sort(function (a, b) {
@@ -3402,6 +3458,7 @@ var LinesCore = (function () {
       var ins = [], patches = [], sum = { added: 0, updated: 0, deactivated: 0, with_pin: 0, can_use: 0, can_admin: 0 };
       people.forEach(function (p) {
         var cur = has(local, '#' + p.id) ? local['#' + p.id] : null;
+        if (keepPins) p.pin_hash = cur && cur.source === 'ref' && p.active ? cur.pin_hash : '';
         if (p.active) { if (p.pin_hash) sum.with_pin++; if (p.use) sum.can_use++; if (p.admin) sum.can_admin++; }
         if (!cur) {
           // звільнених, яких у «Персонал» ніколи не було, не додаємо
@@ -3413,15 +3470,21 @@ var LinesCore = (function () {
           return;
         }
         // рядок із таким ID уже є (навіть заведений колись вручну) — далі його веде довідник; «Лінії» лишаються
-        var patch = { id: p.id }, ch = false;
-        FIELDS.forEach(function (k) { if (!sameVal(p[k], cur[k])) { patch[k] = p[k]; ch = true; } });
+        // Зміна самого лише PIN — «тиха»: записується, але не рахується зміною й не оновлює час рядка. Інакше підсумок
+        // синхронізації відповідав би на питання «чи збігається PIN людини з ось цим» (підбір в обхід обмежень входу)
+        var patch = { id: p.id }, ch = false, quiet = false;
+        FIELDS.forEach(function (k) {
+          if (sameVal(p[k], cur[k])) return;
+          patch[k] = p[k];
+          if (k === 'pin_hash') quiet = true; else ch = true;
+        });
         if (cur.source !== 'ref') { patch.source = 'ref'; ch = true; }
         if (cur.pin) { patch.pin = ''; ch = true; }
         if (ch) {
           patch.synced = now; patch.sort = p.sort;
           if (cur.source === 'ref' && cur.active && !p.active) sum.deactivated++; else sum.updated++;
           patches.push(patch);
-        } else if (cur.sort !== p.sort) patches.push({ id: p.id, sort: p.sort });   // лише порядок — не «зміна»
+        } else if (quiet || cur.sort !== p.sort) { patch.sort = p.sort; patches.push(patch); }   // лише PIN чи порядок — не «зміна»
       });
       // кого в довіднику вже немає — вимикаємо (рядок лишається: на нього посилаються журнали)
       tbl('staff').forEach(function (s) {
@@ -3595,6 +3658,97 @@ var LinesCore = (function () {
       var text = subject + '\nОбладнання: ' + where(d.line_id, d.unit_id) + '\nСтан: ' + d.summary + '\nВідлік від: ' + K.fmtD(d.ref_date) +
         (rule && rule.instructions ? '\n\nІнструкція:\n' + rule.instructions : '') + textFooter();
       return { subject: subject, html: mailWrap(subject, d.summary, body), text: text };
+    }
+    /* Пауза входу після невірних PIN (підбір обмежує сервер; у демо-режимі такого листа немає). o.what:
+         'staff' — PIN працівника o.staff_id не перевіряється до o.until;
+         'many'  — пауза вже в o.count людей одразу (схоже на підбір);
+         'all'   — PIN не перевіряється ні в кого до o.until (забагато невірних PIN на всіх разом);
+         'owner' — аварійний PIN власника не приймається до o.until.
+       o.fails / o.hours — поріг, що спрацював; o.menu — назва меню таблиці.
+       Ключ — один лист кожного виду на чверть доби: підбором не завалити пошту й не вичерпати денний ліміт листів */
+    function noticeLock(o) {
+      o = o || {};
+      var K = kit(), now = nowD(), what = o.what === 'owner' || o.what === 'many' || o.what === 'all' ? o.what : 'staff';
+      var until = parseDate(o.until, K), till = until ? K.fmtDT(until) : '—';
+      var fails = Math.round(+o.fails) || 0, hours = Math.round(+o.hours) || 6, count = Math.round(+o.count) || 0;
+      var menu = '«' + (toStr(o.menu) || 'Облік ліній') + ' → Зняти паузи входу»';
+      var guide = 'розділ «Обмеження й поради» інструкції';
+      var P = function (html) { return '<p style="margin:10px 0 0;">' + html + '</p>'; };
+      var subject, sub, rows = [], paras = [], lines = [];
+      var say = function (lead, textRest) {
+        paras.push(P((lead ? '<b>' + esc(lead) + '</b> ' : '') + esc(textRest)));
+        lines.push((lead ? lead + ' ' : '') + textRest);
+      };
+      if (what === 'staff') {
+        var s = find('staff', toStr(o.staff_id)), name = (s && s.name) || 'працівник';
+        subject = 'Вхід із PIN призупинено — ' + name;
+        sub = 'Забагато невірних PIN';
+        rows.push(trHtml(['Працівник', esc(name) + (s && s.position ? small(s.position) : '')]));
+        rows.push(trHtml(['Причина', esc(fails + ' різних невірних PIN за ' + hours + ' год (з усіх планшетів разом)')]));
+        rows.push(trHtml(['Пауза до', esc(till)]));
+        lines.push('Працівник: ' + name, 'Причина: ' + fails + ' різних невірних PIN за ' + hours + ' год (з усіх планшетів разом)', 'Пауза до: ' + till, '');
+        say('', 'Поки діє пауза, PIN цієї людини не перевіряється. Працювати на лінії вона може: планшет пустить її без PIN, ' +
+          'а записи матимуть позначку «' + LABELS.auth.unverified + '». У «Керівництво» під час паузи вона не ввійде.');
+        say('Людина забула PIN?', 'Нагадайте його та зніміть паузу: меню Google-таблиці ' + menu + '.');
+        say('Людина PIN не вводила?', 'Тоді його хтось підбирає. Змініть цій людині PIN, а планшетам — токен доступу (' + guide + ').');
+        say('', 'Про нові паузи протягом найближчих годин окремого листа не буде.');
+      } else if (what === 'many') {
+        subject = 'Схоже на підбір PIN: вхід призупинено вже у ' + count + ' людей';
+        sub = '';
+        say('', 'За останні ' + hours + ' год вхід із PIN призупинено щонайменше у ' + count + ' людей: у кожного набралося по ' + fails +
+          ' різних невірних PIN. Одночасно стільки людей PIN не забувають — найімовірніше, PIN перебирають: з планшета або ' +
+          'з пристрою, де відомий токен доступу.');
+        say('Що зробити.', 'Змініть токен доступу планшетів (' + guide + ') і введіть новий на кожному планшеті. ' +
+          'Людям, чий PIN могли вгадати, змініть PIN.');
+        say('', 'Люди на паузі працюють далі, їхні записи мають позначку «' + LABELS.auth.unverified + '». Зняти паузи: меню Google-таблиці ' + menu + '.');
+      } else if (what === 'all') {
+        subject = 'Перевірку PIN призупинено для всіх: забагато невірних PIN';
+        sub = '';
+        rows.push(trHtml(['Причина', esc(fails + ' різних невірних PIN за ' + hours + ' год (усі люди й планшети разом)')]));
+        rows.push(trHtml(['Пауза до', esc(till)]));
+        lines.push('Причина: ' + fails + ' різних невірних PIN за ' + hours + ' год (усі люди й планшети разом)', 'Пауза до: ' + till, '');
+        say('', 'Поки діє пауза, PIN не перевіряється ні в кого. Лінії працюють далі: планшет пускає людей без PIN, а записи мають ' +
+          'позначку «' + LABELS.auth.unverified + '». У «Керівництво» можна ввійти лише аварійним PIN власника.');
+        say('Що це означає.', 'Стільки помилок за кілька годин буває хіба в перші дні роботи з PIN. Інакше PIN, найімовірніше, ' +
+          'перебирають — з планшета або з пристрою, де відомий токен доступу.');
+        say('Що зробити.', 'Якщо це не перші дні — змініть токен доступу планшетів (' + guide + ') і введіть новий на кожному планшеті. ' +
+          'Зняти паузу: меню Google-таблиці ' + menu + '.');
+      } else {
+        subject = 'Аварійний вхід призупинено: забагато невірних PIN власника';
+        sub = '';
+        rows.push(trHtml(['Причина', esc(fails + ' різних невірних аварійних PIN за ' + hours + ' год (з усіх пристроїв разом)')]));
+        rows.push(trHtml(['Пауза до', esc(till)]));
+        lines.push('Причина: ' + fails + ' різних невірних аварійних PIN за ' + hours + ' год (з усіх пристроїв разом)', 'Пауза до: ' + till, '');
+        say('', 'Поки діє пауза, аварійний PIN власника не приймається — навіть правильний. Особистий вхід керівників ' +
+          '(власним PIN) працює як завжди.');
+        say('Це були ви?', 'Зніміть паузу: меню Google-таблиці ' + menu + '.');
+        say('Не ви?', 'Хтось підбирає аварійний PIN — отже, знає токен доступу планшетів. Змініть токен доступу й аварійний PIN (' + guide + ').');
+      }
+      return { key: 'lock:' + what + ':' + K.key(now) + ':' + Math.floor(K.parts(now).H / 6), kind: 'security', to: recipients('digest'),
+        subject: subject, html: mailWrap(subject, sub, (rows.length ? tableHtml(rows) : '') + paras.join('')),
+        text: subject + '\n' + lines.join('\n') + textFooter() };
+    }
+    /* Довідник персоналу підключено / відключено — лист керівникам: така зміна одразу міняє список людей на всіх
+       планшетах, їхні права й PIN, тож не повинна пройти непоміченою. o: {mode: 'on' | 'off', by — хто (текст),
+       device, sum — підсумок синхронізації (для 'on'), also — адреси, які отримували листи ДО зміни} */
+    function noticeRef(o) {
+      o = o || {};
+      var K = kit(), now = nowD(), on = o.mode !== 'off', sum = o.sum || null;
+      var subject = on ? 'Довідник персоналу підключено' : 'Довідник персоналу відключено — персонал знову ведеться вручну';
+      var pairs = [['Хто', toStr(o.by) || '—'], ['Пристрій', toStr(o.device) || '—'], ['Коли', K.fmtDT(now)]];
+      if (on) pairs.push(['Таблиця довідника', toStr(settings().staff_source)]);
+      if (on && sum) {
+        pairs.push(['Люди', 'активних: ' + sum.active + ', з PIN: ' + sum.with_pin + ', доступ до ліній: ' + sum.can_use +
+          ', до «Керівництва»: ' + sum.can_admin]);
+      }
+      var what = on ? 'Відтепер список людей на планшетах, їхні права й PIN беруться з цієї таблиці.'
+        : 'Відтепер на планшетах діють люди, заведені вручну в розділі «Персонал», і їхні PIN.';
+      var warn = 'Якщо ви цього не робили й не доручали — поверніть налаштування («Керівництво → Налаштування → Довідник ' +
+        'персоналу») і змініть аварійний PIN власника та токен доступу (розділ «Обмеження й поради» інструкції).';
+      var P = function (t) { return '<p style="margin:10px 0 0;">' + esc(t) + '</p>'; };
+      return { key: 'staffref:' + now.toISOString(), kind: 'security', to: recipients('digest', null, toEmails(o.also)), subject: subject,
+        html: mailWrap(subject, '', tableHtml(pairs.map(function (x) { return trHtml([x[0], esc(x[1])]); })) + P(what) + P(warn)),
+        text: subject + '\n' + pairs.map(function (x) { return x[0] + ': ' + x[1]; }).join('\n') + '\n\n' + what + '\n' + warn + textFooter() };
     }
     function keyChecker(s) {
       if (!s) return function () { return false; };
@@ -3939,6 +4093,10 @@ var LinesCore = (function () {
       buildDigest: entry(buildDigest),
       dueAlerts: entry(dueAlerts),
       logNotices: entry(logNotices),
+      // лист керівникам про паузу входу після невірних PIN (підбір обмежує хост)
+      lockNotice: entry(noticeLock),
+      // лист керівникам про підключення / відключення довідника персоналу
+      refNotice: entry(noticeRef),
       sentKeys: entry(sentKeys),
       recomputeLine: entry(function (id) { return recomputeLineI(id, null, { from: -Infinity }); }),
       recomputeRule: entry(function (id) { return recomputeRuleI(id); }),
