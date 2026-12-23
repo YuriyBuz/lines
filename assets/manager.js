@@ -563,7 +563,7 @@
           duration_min: v.duration_min, downtime_min: v.downtime_min };
         if (v.duration_min > 0) p.started = new Date(ts - v.duration_min * 60000).toISOString();
         if (meter && v.meter_value !== null && v.meter_value !== undefined) { p.meter_value = v.meter_value; if (v.meter_reset) p.meter_reset = true; }
-        return Api.write('work', p, { wait: 6000 }).then(function (r) {
+        return Api.write('work', p, { wait: 6000, as: 'manager' }).then(function (r) {
           // пам’ять пристрою переповнена: запис прийнято в чергу вкладки й надішлеться — це не відмова
           // (попередження показує App); повторне «Записати» створило б дубль
           if (!r.ok && !memQueued(r)) {
@@ -2043,7 +2043,7 @@
       }).then(function (s) {
         if (s === null) return;
         Api.write('reading', { meter_id: m.id, value: UI.num(s), mode: m.mode, operator: managerName() || 'Керівник', staff_id: managerId(),
-          note: 'Внесено в розділі керівництва' }, { wait: 5000 }).then(function (r) {
+          note: 'Внесено в розділі керівництва' }, { wait: 5000, as: 'manager' }).then(function (r) {
           if (!r.ok && !memQueued(r)) { if (r.op) Api.discardRejected(r.op.op_id); UI.alert({ title: 'Показник не записано', text: r.message || 'Сервер відхилив запис' }); return; }
           if (memQueued(r)) UI.toast('Показник прийнято, але пам’ять пристрою заповнена — не закривайте застосунок, доки запис не надішлеться', { tone: 'warn', ms: 8000 });
           else UI.toast(r.queued ? 'Показник збережено на пристрої — надішлеться автоматично' : 'Показник записано', { tone: r.queued ? 'info' : 'ok' });
@@ -2211,7 +2211,7 @@
     var iss = r.issues || [], total = r.issues_total || iss.length;
     return '<div class="box ' + (total ? 'warn' : 'ok') + ' m-sync" data-sync="ok" role="status">' + icon(total ? 'alert' : 'check') + '<div><b>Список персоналу оновлено з довідника.</b> ' +
       esc('Активних працівників: ' + (r.active || 0) + ' (додано ' + (r.added || 0) + ', змінено ' + (r.updated || 0) + ', вимкнено ' + (r.deactivated || 0) + '). З PIN: ' + (r.with_pin || 0) +
-        '. Доступ до ліній: ' + (r.can_use || 0) + ', до «Керівництва»: ' + (r.can_admin || 0) + '.') +
+        '. Доступ до ліній: ' + (r.can_use || 0) + ', до «Керівництва»: ' + (r.can_admin || 0) + '. PIN — як у довіднику зараз (зміни PIN у «змінено» не рахуються).') +
       (total ? '<p class="m-sync-h">Зауваження до довідника (' + total + ') — виправте їх у таблиці довідника:</p><ul class="m-sync-issues">' + iss.slice(0, 12).map(function (x) {
         return '<li>' + (x.name ? '<b>' + esc(x.name) + '</b>' : '') + (x.emp_id && x.emp_id !== x.name ? ' <span class="mono small">' + esc(x.emp_id) + '</span>' : '') +
           (x.name || x.emp_id ? ' — ' : '') + esc(x.text || x.problem || '') + '</li>';

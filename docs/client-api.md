@@ -10,7 +10,7 @@
 
 ## 0. Загальні правила
 
-* Порядок скриптів (`index.html`, усі з однаковою версією `?v=N`, зараз `?v=3`): `core.js` → `local-store.js` → `api.js` → `ui.js` →
+* Порядок скриптів (`index.html`, усі з однаковою версією `?v=N`, зараз `?v=4`): `core.js` → `local-store.js` → `api.js` → `ui.js` →
   `app.js` → `operator.js` → `manager.js`. Стилі: `styles.css` → `operator.css` → `manager.css`.
 * Збірки немає. Клієнтський код — ES2017 (`const`/`let`, стрілки, шаблонні рядки дозволені;
   **без** `?.`, `??`, `import/export`). Кожен файл — IIFE або один глобал.
@@ -199,17 +199,64 @@ summary /*«залишилось 5 дн. · 38 мотогод»*/, overdue_days,
 
 ## 3. Люди: оператор і керівник — `App`
 
+Людей беруть лише зі списку персоналу — `App.state.staff`: `{id, name, short_name, position, department, role,
+line_ids, has_pin, can_use, can_admin, active, sort}` (ні PIN, ні його хешу на пристрої немає). Список веде керівник
+у «Персоналі» або довідник персоналу підприємства (`settings.staff_ref === true`). PIN перевіряє сервер (дія `login`,
+§3.1); на пристрої PIN не зберігається ніде й ніколи.
+
 | Виклик | Опис |
 |---|---|
-| `App.operator()` | поточний оператор пристрою `{staff_id, name, role, since}` або `null` (спливає через 14 год) |
-| `App.requireOperator(lineId)` | → `Promise<оператор|null>`. Якщо чинний і допущений до лінії — одразу; інакше вікно вибору (великі кнопки людей лінії, PIN-клавіатура для тих, у кого `pin_hash`, «Інша людина» — вільне імʼя, `staff_id:''`). `null` = скасовано — **нічого не записуйте** |
-| `App.chooseOperator(lineId?)` | те саме вікно завжди (зміна оператора; є кнопка «Завершити зміну») |
+| `App.operator()` | сеанс оператора пристрою `{staff_id, name, short_name, position, since, level, token?, exp?, relogin?, asked?}` або `null` (спливає через `operator_session_hours`; людини вже немає в списку — теж `null`) |
+| `App.sessionLevel(op)` | як підтверджено особу: `'pin'` (PIN перевірив сервер) · `'none'` (PIN у людини немає або його не питають) · `'offline'` (вибрано без звʼязку) · `'unverified'` (сервер входу не підтвердив: пауза PIN, токен перестав діяти, збій) · `''` (нікого) |
+| `App.requireOperator(lineId)` | → `Promise<сеанс|null>`. Чинний і допущений до лінії — одразу; інакше вікно вибору |
+| `App.chooseOperator(lineId?)` | вікно «Хто працює…» завжди (`.modal-operator`): кнопки людей `[data-staff]` (`data-pin="1"` — спитають PIN) у `[data-op-list]` — список перемальовується, щойно приходять свіжі дані; «Завершити зміну». PIN — клавіатура `.modal-keypad[data-kp="operator"]` |
+| `App.confirmPin(staffId)` | підтвердити PIN чинного оператора (сеанс `offline` / `unverified` → `pin`); зміна не переривається |
 | `App.signOut()` | завершити зміну (оператора не вибрано) |
-| `App.requireAdmin(opts?)` | → `Promise<boolean>`: PIN керівника (клавіатура) → `Api.adminLogin` → запамʼятовується до закриття вкладки (sessionStorage). Демо-режим: PIN `1234` (підказка показується) |
-| `App.isAdmin()` / `App.adminLogout()` | стан входу / вихід (з розділу `#/m…` — на `#/`) |
+| `App.requireAdmin(opts?)` | → `Promise<boolean>`. Чинний сеанс керівника — одразу `true`; інакше «Вхід для керівництва» (`.modal-admin`): людина з `can_admin` → її PIN (`[data-kp="manager"]`, `Api.managerLogin`) або «Аварійний вхід (PIN власника)» (`[data-adm="emergency"]` → `[data-kp="emergency"]`, `Api.adminLogin`). Демо-режим: керівник S7, PIN `1234`; аварійний PIN `1234` |
+| `App.isAdmin()` / `App.adminLogout()` / `App.adminLabel()` | стан входу / вихід (з `#/m…` і `#/setup` — на `#/`, відкриті вікна закриваються) / хто увійшов (для підписів) |
 
-У запис передавайте `operator: op.name, staff_id: op.staff_id`.
-Якщо ADMIN-дія отримала `ADMIN_REQUIRED` (PIN змінили), App сам просить PIN ще раз на `#/m…`.
+Що `App` робить сам (екранам про це дбати не треба):
+
+* **Вхід оператора ніколи не блокує роботу.** Сервер недоступний → сеанс `offline`. Сервер відповів `RATE_LIMIT`
+  (перевірку PIN призупинено після невірних спроб) → вікно «PIN зараз не перевіряється» (`.modal-confirm`) →
+  «Працювати без підтвердження» → сеанс `unverified`. Інша помилка сервера → теж `unverified`. Записи таких
+  сеансів сервер позначає; коли звʼязок / перевірка повертаються, App один раз пропонує ввести PIN.
+* **Сеанс керівника окремий від сеансу оператора** й живе у вкладці. Вхід оператора — навіть із PIN і правами
+  керівника — «Керівництво» не відкриває. Сеанс керівника завершується: після `Api.options.adminIdleMs` (15 хв) без дій
+  людини у вкладці; зі строком токена (≤ 8 год); коли на планшеті зміну починає ІНША людина; кнопкою виходу. У перших
+  двох випадках PIN не питають — «Керівництво» зникає з екрана (подія `admin (false)`, перехід на `#/`).
+* ADMIN-дія отримала `ADMIN_REQUIRED` (роль відібрано, PIN змінили) → на `#/m…` App сам відкриває вхід ще раз.
+* `#/setup` на налаштованому пристрої — після входу керівника. Немає звʼязку або сервер не приймає токен → «Змінити
+  без входу» відкриває **обмежений** майстер (`[data-w-lim]`): новий токен для того самого сервера, назва, лінія, тема;
+  поле адреси — `readonly`, кроку «Режим» немає. Обмеження знімає `[data-w="unlock"]` + чинний токен пристрою.
+
+У запис передавайте `operator: op.name, staff_id: op.staff_id` — підтвердження особи `Api.write` додає сам (§4.2).
+
+### 3.1 Дія `login`, токени входу, позначка довіри
+
+`login {staff_id, pin?, scope?}` — не ADMIN, у пакеті (`batch`) заборонена, у чергу не стає →
+`{ok, token, exp, level: 'pin'|'none', scope: 'use'|'admin', staff, caps: {use, admin}, admin}`.
+
+* Без `scope` — вхід на лінії. PIN потрібен, якщо він у людини є і `pin_policy` ≠ `off` (введений PIN перевіряється
+  завжди). Токен діє `operator_session_hours`. **Прав керівника такий токен не дає ніколи** (`admin: false`).
+* `scope: 'admin'` — вхід у «Керівництво»: лише людина з `caps.admin`, лише з PIN (за будь-якої `pin_policy`);
+  токен діє `min(operator_session_hours, 8)` год; у відповіді `admin: true`.
+* Відмови: `NOT_FOUND` (людини немає серед активних), `NO_ACCESS` (немає прав), `PIN_REQUIRED`, `BAD_PIN`,
+  `PIN_NOT_SET`; `RATE_LIMIT` — PIN зараз не перевіряється: `until` (ISO, до коли) і `locked` (`true` — «довга» пауза:
+  у цієї людини чи в усіх; `false` — коротка: цей пристрій або потік запитів); `LOCKED` — сервер був зайнятий, PIN не
+  перевірено й спробу не зараховано (`Api.staffLogin` повторює запит сам, `lockedRetries`); `RETRY` (клієнтська) —
+  канал звʼязку змінився, PIN треба ввести ще раз (сам він повторно не надсилається).
+* Обмеження підбору рахує сервер (`Server.gs`; у демо — спрощено `LocalBackend`): 5 невірних PIN людини з одного
+  пристрою за 10 хв; 15 різних невірних PIN людини з усіх пристроїв за 6 год; 80 різних на всіх людей за 6 год;
+  100 невірних з усіх пристроїв за 10 хв. Аварійний PIN: 10 з пристрою або 60 з усіх за 10 хв; 30 різних за 6 год —
+  будь-який запит з аварійним PIN тоді отримує `RATE_LIMIT`. Запит без PIN не обмежується.
+* Токен: `t1|<staff_id>|<iat>|<exp>|<pin|none|admin>|<підпис>`. Їде або всередині запису оператора
+  (`params.op_token`), або на верхньому рівні запиту керівника (поруч з `action`) — там буває лише токен рівня `admin`.
+* У кожному записі (`event | checklist | work | reading`) сервер сам ставить `auth`: `pin` · `none` · `offline`
+  (клієнт передав `auth_hint: 'offline'`) · `unverified` (токена немає або він не діє) · `unknown` (людини немає серед
+  активних). Мітки — `UI.label('auth', v)`; «слабкі» — три останні. Через позначку запис не відхиляється ніколи.
+  Відповідь запису містить `auth`; якщо токен сеансу сервер не прийняв, `Api` знімає його (подія `operator
+  {relogin: true}`), а `App` пропонує ввести PIN.
 
 ---
 
@@ -220,10 +267,12 @@ summary /*«залишилось 5 дн. · 38 мотогод»*/, overdue_days,
 → **`Promise<відповідь>`, який ніколи не відхиляється.** Успіх — відповідь ядра (`ok:true`, SPEC §3.4);
 помилка — `{ok:false, error, message /*українською*/}`.
 
-* `opts.admin: true` — додати PIN керівника (для ADMIN-дій — `ACTIONS[a].admin` — додається автоматично);
-  `opts.timeout` (мс, типово 30000).
+* `opts.admin: true` — додати вхід керівника (для ADMIN-дій — `ACTIONS[a].admin` — додається автоматично): аварійний
+  PIN власника в полі `admin` або токен особистого входу в полі `op_token` верхнього рівня. `opts.timeout` (мс, типово 30000).
+  Запит з аварійним PIN сервер виконує під коротким блокуванням; зайнято — `LOCKED` (не виконано нічого): читання
+  `Api.call` повторює сам (`lockedRetries` × `lockedRetryMs`), для записів показуйте «спробуйте ще раз».
 * Коди помилок сервера: `BAD_TOKEN`, `ADMIN_REQUIRED`, `BAD_REQUEST`, `NOT_FOUND`, `UNKNOWN_ACTION`,
-  `LOCKED`, `SERVER_ERROR`, `RATE_LIMIT`. Клієнтські (`client:true`): `NETWORK` (немає звʼязку),
+  `LOCKED`, `SERVER_ERROR`, `RATE_LIMIT`; вхід (§3.1): `NO_ACCESS`, `PIN_REQUIRED`, `BAD_PIN`, `PIN_NOT_SET`. Клієнтські (`client:true`): `NETWORK` (немає звʼязку),
   `TIMEOUT`, `BAD_RESPONSE` (не JSON / HTML-сторінка), `NOT_CONFIGURED`, `TOO_LARGE` (запит задовгий для JSONP,
   а POST теж не пройшов), `STORAGE_FULL` (лише `Api.write`: сховище пристрою переповнене).
 * Транспорт (віддалений режим): `POST` `text/plain;charset=utf-8` з тілом `{...params, action, token, device, admin?}`
@@ -248,11 +297,16 @@ summary /*«залишилось 5 дн. · 38 мотогод»*/, overdue_days,
 Відповідь має `from`, `to` — межі періоду; клієнт, що не бачить їх у відповіді, має справу зі старим сервером; `status` і `due` —
 завжди «зараз»); `plan {from?, to?}`; ADMIN: `save {table,row}`, `remove`, `void {table,id,note,ts?}` (передавайте `ts`
 запису — сервер знайде його вікном навколо цього часу, а не читанням усього журналу),
-`settings_save {values}`, `digest_preview`, `notices {limit}`, `recompute`, `bootstrap` з `{admin:true}`
+`settings_save {values}` (ключ `staff_source` — підключити / відключити довідник персоналу: окремим запитом, не в `batch`;
+не частіше 6 разів за 6 год; після підключення відповідь містить `staff_sync` — підсумок, як у дії нижче),
+`staff_sync` (оновити персонал з довідника зараз → `{ok, total, active, added, updated, deactivated, with_pin, can_use,
+can_admin, issues: [{emp_id, name, problem, text}], issues_total, synced_at, note}`; у `updated` не входять зміни самого
+лише PIN; довідник читає сервер — клієнт його передати не може), `digest_preview`, `notices {limit}`, `recompute`, `bootstrap` з `{admin:true}`
 (неактивні записи, `manager_emails`, `config_issues`: `[{table, sheet, id, name, problem: 'no_id'|'duplicate'|'bad_pin'|'no_occasion'}]`).
 `save` приймає рядок, доданий у таблиці з ID не за шаблоном (кирилиця, пробіл), — він редагується як є; НОВИЙ ID — лише
 `[A-Za-z0-9_.:-]`. `notices` → `{notices:[{id, ts, kind, key, to, subject, status:'sent'|'error'|'preview', error}]}`
-(в аркуші «Сповіщення» статус — українською: «Надіслано», «Помилка», «Демо: не надсилалося»).
+(в аркуші «Сповіщення» статус — українською: «Надіслано», «Помилка», «Демо: не надсилалося»; `kind: 'security'` —
+«Безпека входу»: паузи перевірки PIN і підключення / відключення довідника).
 Для `save` НОВОГО рядка передавайте `row.id = Api.newId()` — тоді повтор запиту не створить дубль.
 
 Відповіді «Н/З» (не застосовується) рахуються окремо:
@@ -279,6 +333,12 @@ summary /*«залишилось 5 дн. · 38 мотогод»*/, overdue_days,
 | `{ok:false, queued:true, error:'STORAGE_FULL', op, message}` | сховище пристрою переповнене (навіть після звільнення кешу bootstrap і залишків демо-даних): запис лише в пам’яті вкладки й надішлеться, поки застосунок відкритий; `Api.net().storage_full`, подія `error`, банер і тост від App |
 
 `op = {op_id, action, params, target, queued_at, tries, last_error, line_id}`.
+
+**Підтвердження особи** `Api.write` додає сам, у мить запису в чергу (запис, зроблений без звʼязку, надійде з тим
+підтвердженням, з яким його зробили): для `params.staff_id` чинного оператора пристрою — `op_token` його сеансу або
+`auth_hint: 'offline'`; сеанс `unverified` не додає нічого. `opts.as: 'manager'` — запис із розділу «Керівництво»:
+особу підтверджує токен особистого входу керівника (якщо `staff_id` — це він). Запис з екранів лінії підтвердження
+в сеансу керівника не «позичає».
 `Api.write` НЕ перевіряє дані: валідуйте форму до запису (обовʼязкові поля, `ts` не старший за 45 днів
 для подій/чек-листів/показників, 366 — для робіт).
 
@@ -324,7 +384,7 @@ Api.write('reading', { meter_id, value: 15, mode: 'abs', reset: true, operator: 
 | `Api.queue()` | операції поточного підключення (копії, FIFO) |
 | `Api.pendingFor(lineId)` | операції черги лінії — показуйте їх в історії як «очікує синхронізації» |
 | `Api.allQueued()` | усі операції (+ `other_target:true` для чужих) |
-| `Api.rejected()` | відхилені (`{…op, error, message, rejected_at}`) |
+| `Api.rejected()` | відхилені (`{…op, error, message, rejected_at}`); зберігаються БЕЗ `params.op_token` (токен входу не лежить на пристрої довше, ніж треба). `Api.retryRejected` підтверджує запис чинним сеансом тієї самої людини; немає такого — сервер позначить його `unverified` |
 | `Api.retryRejected(opId|'all')`, `Api.discardRejected(opId|'all')`, `Api.discardQueued(opId|'other')` | керування |
 | `Api.resume()` | зняти паузу й надіслати |
 | `App.describeOp(op)` | `{title, sub}` українською для списків (напр. «Стан лінії → Простій (Перерва)») |
@@ -341,15 +401,21 @@ Api.write('reading', { meter_id, value: 15, mode: 'abs', reset: true, operator: 
 | `Api.net()` | `{mode, online:true|false|null, transport:'post'|'jsonp'|'local', paused:{code,message}|null, pending, pending_other, rejected, flushing, next_retry_at, last_ok_at, last_error:{error,message,at}|null, boot_at, skew_ms, skew_known /*чи був замір*/, skew_rtt, storage_full}` |
 | `Api.now()`, `Api.skew()`, `Api.newId()` | час із поправкою; поправка, мс; новий id (12 символів base36) |
 | `Api.config()` / `Api.saveConfig(patch)` | налаштування пристрою `{mode:'local'|'remote'|'', endpoint, token, device, pinned_line, theme:'dark'|'light', operator}` (`'fl_lines_v1'`) |
-| `Api.adminLogin(pin)` → `Promise<відповідь>`, `Api.adminLogout()`, `Api.isAdmin()` | PIN керівника (sessionStorage `'fl_lines_admin'`) |
+| `Api.staffLogin(staffId, pin?, {scope, timeout}?)` | дія `login` (§3.1) → `Promise<відповідь>`; PIN живе лише в цьому виклику; `LOCKED` повторюється сам |
+| `Api.managerLogin(staffId, pin)` | особистий вхід керівника: `login` зі `scope: 'admin'`; сеанс керівника створюється лише за відповіді `admin: true` |
+| `Api.adminLogin(pin)` | аварійний вхід: PIN власника перевіряє дія `admin_check` |
+| `Api.adminLogout()`, `Api.isAdmin()`, `Api.adminInfo()` | вихід; чи є чинний сеанс керівника (заодно перевіряє строк і час без дій); `{kind:'pin'}` або `{kind:'staff', staff_id, name, exp}` |
+| `Api.adminTouch()` | «людина щось робить у вкладці» — продовжує чинний сеанс керівника (App викликає на `pointerdown` / `keydown` / `wheel` / `touchstart`) |
 | `Api.testConnection(endpoint, token)` | перевірка без збереження → `{ok, transport, version, company, boot}` або помилка (адреса `/dev` → `BAD_REQUEST` одразу) |
 | `Api.isDevUrl(url)` | чи це тестове розгортання Apps Script (`https://script.google.com/…/dev`): воно відповідає лише редакторам проєкту, анонімний планшет отримує сторінку входу Google. Майстер таку адресу не приймає, «Пристрій» показує попередження, а помилки зв’язку для неї пояснюють причину |
 | `Api.isRead(action)`, `Api.target()` | чи READ-дія; ключ поточного підключення |
-| `Api.options` | `{timeout, writeWait, batchMax, backoff:[с…], jsonpMaxUrl, skewMaxRtt, skewStaleMs, restampMs, probeTimeout, ackKeepMs, postReprobeMs, postReprobeForceMs}` — для тестів |
+| `Api.options` | `{timeout, writeWait, batchMax, backoff:[с…], jsonpMaxUrl, skewMaxRtt, skewStaleMs, restampMs, probeTimeout, ackKeepMs, postReprobeMs, postReprobeForceMs, loginTimeout, adminIdleMs /*15 хв; 0 — не завершувати*/, lockedRetries, lockedRetryMs}` — для тестів |
 
 Події `Api.on(name, fn)` (повертає функцію відписки; `Api.off(name, fn)`):
 `boot (data, {source:'server'|'ack'|'prime', at})`, `queue (netInfo)`, `net (netInfo)`,
-`ack ({op, data})`, `error ({op, error, message, rejected:true})`, `admin ({admin}|{required:true})`, `config (cfg)`.
+`ack ({op, data})`, `error ({op, error, message, rejected:true})`, `operator ({relogin:true})` — сервер не прийняв токен сеансу
+оператора, `admin ({admin} | {required:true, reason?: 'idle'|'expired'})` — без `reason`: сервер відмовив у правах;
+`config (cfg, {remote:true}?)` — `remote`: налаштування змінила інша вкладка цього ж пристрою.
 
 ---
 
@@ -358,8 +424,10 @@ Api.write('reading', { meter_id, value: 15, mode: 'abs', reset: true, operator: 
 * `LocalStore` — `LinesCore.MemoryStore`, збережений у `localStorage 'fl_lines_demo_v1'` (запис із затримкою
   400 мс і при `pagehide`; при переповненні — видаляє найстаріші рядки журналів).
 * `LocalBackend.init()` → `Promise<{seeded, summary}>` (засіває `LinesCore.seedDemo` з `now` = зараз, якщо порожньо);
-  `LocalBackend.handle(req)` → `Promise<відповідь ядра>` (`req.admin === '1234'` → керівник; `_notify` → журнал
-  «Сповіщення» зі статусом `preview`); `LocalBackend.resetDemo()` → `Promise<summary>`;
+  `LocalBackend.handle(req)` → `Promise<відповідь ядра>` (`req.admin === '1234'` → аварійний вхід; `op_token` → особистий
+  вхід, як на сервері; `login` — PIN перевіряє ядро, після 5 різних невірних PIN людини — `RATE_LIMIT` з `until` і
+  `locked: false` до кінця 10 хв, лічильник — у памʼяті вкладки; `_notify` → журнал «Сповіщення» зі статусом `preview`).
+  Демо-люди з PIN: S1 — `1111`, S7 (керівник) — `1234`; довідник персоналу в демо не підключається; `LocalBackend.resetDemo()` → `Promise<summary>`;
   `LocalBackend.info()` → `{ready, admin_pin, key, created, saved, size, error}`; `LocalBackend.ADMIN_PIN = '1234'`;
   `LocalBackend.store`, `LocalBackend.app` (ядро — лише для діагностики).
 * Контракт сховища ядра (`LinesCore.createApp(store)`; так само `SheetStore` у `Server.gs`): `all(t)`, `since(t, date)`,
@@ -452,7 +520,7 @@ field*, emptyState, spinner, kv, bars, stackBar, stateBar, legend, stateLegend, 
 | `UI.table({columns:[{key, label, num, dec, sortable=true, value(row), render(row)→HTML, csv(row), className, width, title}], rows, sort:{key, dir}, empty, onRow(row,e), rowClass(row), rowAttrs(row), maxHeight, className, caption})` | → `HTMLElement` (`div.tbl-wrap`) з `setRows(rows)`, `getRows()`, `sortBy(key, dir)`; порожні значення при сортуванні — внизу; клас рядка `is-void` — закреслення |
 | `UI.csv('журнал.csv', columns, rows)`, `UI.download(name, content, mime)` | CSV для Excel (`;`, BOM, кома в числах, захист від формул) |
 | `UI.tick(root)` | оновити всі `[data-since]` (App робить це щосекунди) |
-| `UI.isModalOpen()` | чи відкрито модальне вікно |
+| `UI.isModalOpen()` / `UI.closeModals()` | чи відкрито модальне вікно / закрити всі відкриті вікна, як «Скасувати» (верхнє — першим) |
 
 ---
 
@@ -495,7 +563,8 @@ field*, emptyState, spinner, kv, bars, stackBar, stateBar, legend, stateLegend, 
 ## 8. Події `App.on(name, fn)` → відписка
 
 `boot (state, meta)` — нові дані · `queue (netInfo)` · `net (netInfo)` · `route (ctx)` · `operator (op|null)` ·
-`admin (bool)` · `theme ('dark'|'light')`.
+`admin (bool)` — вхід керівника зʼявився / зник (вихід, 15 хв без дій, строк входу, зміну почала інша людина) ·
+`theme ('dark'|'light')`.
 
 ---
 
@@ -503,12 +572,13 @@ field*, emptyState, spinner, kv, bars, stackBar, stateBar, legend, stateLegend, 
 
 | Ключ | Вміст |
 |---|---|
-| `fl_lines_v1` | налаштування пристрою (`Api.config()`) |
-| `fl_lines_queue` / `fl_lines_rejected` | черга / відхилені операції |
+| `fl_lines_v1` | налаштування пристрою (`Api.config()`), зокрема сеанс оператора `operator` з токеном входу (PIN — ніколи) |
+| `fl_lines_queue` / `fl_lines_rejected` | черга (записи несуть `op_token` автора) / відхилені операції (без `op_token`) |
 | `fl_lines_boot` | кеш bootstrap `{target, at, data}` |
 | `fl_lines_skew` | поправка годинника: найточніший замір `{skew /*мс*/, rtt, at}` |
 | `fl_lines_demo_v1` | дані демо-режиму (`LocalStore`) |
-| session `fl_lines_admin` | PIN керівника на сеанс |
+| session `fl_lines_admin` | сеанс керівника: особистий вхід — JSON `{staff_id, name, token, exp}` (без PIN); аварійний вхід — PIN власника рядком |
+| session `fl_lines_admin_at` | час останньої дії людини в сеансі керівника (мс) — для завершення після `adminIdleMs` |
 | session `fl_lines_transport` | `{endpoint, t:'jsonp'}` — перемикання на JSONP (POST перевіряється знову у фоні) |
 
 Сховище переповнене → `Api` звільняє місце (видаляє кеш `fl_lines_boot`, а поза демо-режимом — залишки
@@ -591,10 +661,15 @@ Operator.openWorkForm({ line_id: 'L2', mode: 'rule', rule_id: 'R3', heading: 'П
 npm run dev                         # = node tools/dev-server.mjs --seed  → http://localhost:8787/
 node tools/dev-server.mjs --port 8787 --host 127.0.0.1 --seed --token dev-token --admin-pin 1234 \
                           --latency 300 --persist /tmp/lines.json --verbose
+node tools/dev-server.mjs --seed --ref   # + ВИГАДАНИЙ довідник персоналу (REF_DEMO): його читає сам Server.gs
 ```
 
+`--ref` підключає до таблиці окрему «таблицю-довідник» у памʼяті з вигаданими людьми, посадами, ролями й PIN (люди та
+їхні PIN друкуються в консолі) — так перевіряється режим довідника: список людей за ролями, PIN-текст і PIN-число,
+людина без PIN, синхронізація. У `--persist` довідник не зберігається.
+
 У майстрі планшета: «Google-таблиця підприємства» → адреса `http://localhost:8787/exec`, токен `dev-token`;
-PIN керівника — `1234` (друкуються при старті). `--persist` зберігає таблицю (значення аркушів і властивості скрипту)
+аварійний PIN власника — `1234` (друкуються при старті); демо-люди з PIN: S1 — `1111`, S7 (керівник) — `1234`. `--persist` зберігає таблицю (значення аркушів і властивості скрипту)
 у JSON між запусками; `--host 0.0.0.0` — доступ з планшета в мережі (без https сервіс-воркер там не працює).
 Службові адреси `/__*` відповідають лише цьому компʼютеру (loopback), без CORS; запити з чужих сторінок (Origin /
 `Sec-Fetch-Site: cross-site|same-site`) і з чужим `Host` (DNS rebinding) → 403. `--expose-control` дозволяє їх з мережі
@@ -608,17 +683,24 @@ PIN керівника — `1234` (друкуються при старті). `-
 | `POST /__control {"offline":true\|false}` | «мережі немає»: обриваються і `/exec`, і статичні файли (зокрема запити сервіс-воркера — оболонка лише з кешу) |
 | `POST /__control {"blockPost":true}` | обривати лише POST — клієнт переходить на резервний канал JSONP |
 | `POST /__control {"loseResponses":N}` | наступні N записів виконати, але обірвати зʼєднання замість відповіді (перевірка ідемпотентних повторів) |
-| `POST /__control {"latency":мс}` · `{"reset":true,"seed":true}` · `{"run":"hourlyJob"}` | затримка; нова таблиця; серверна функція (`hourlyJob, dailyJob, refreshPlan, recomputeAll, checkDueNow, sendDigestNow, seedDemoData, setup`) |
+| `POST /__control {"latency":мс}` · `{"reset":true,"seed":true}` · `{"run":"hourlyJob"}` | затримка; нова таблиця; серверна функція (`hourlyJob, dailyJob, refreshPlan, recomputeAll, checkDueNow, sendDigestNow, seedDemoData, setup, syncStaffNow`) |
+| `POST /__control {"ref":{"set":{"E-101":{"pin":"9999","status":"Звільнений"}},"add":[{…}]}}` · `{"sync":true}` | лише з `--ref`: змінити вигаданий довідник (PIN, статус, посада, ролі, нова людина); синхронізувати персонал зараз |
 | `GET /__control` (або `POST {}`) | стан `{down, offline, block_post, latency, lose_responses, requests, static_served, dropped_static, dropped_exec}` без токена й PIN; `GET` із параметрами → 405 |
 | `GET /__sheets[?name=Журнал стану][&values=1]` | дані аркушів `{name, header, rows:[{Заголовок: значення}]}` (дати — ISO) |
 | `GET /__mails`, `GET /__requests` | надіслані листи; журнал запитів до `/exec` (дія, пакет, результати `ok/duplicate/…`, `lost`) |
 
-У коді: `const srv = await startDevServer({port: 0, seed: true, token, adminPin, latencyMs, persistFile, exposeControl, quiet: true})` →
-`{url, endpoint, token, adminPin, port, setDown(), setOffline(), blockPost(), loseResponses(n), setLatency(), reset(), run(), sheets(), mails(), requests(), stats(), project, close()}`.
+У коді: `const srv = await startDevServer({port: 0, seed: true, ref: false, token, adminPin, latencyMs, persistFile, exposeControl, quiet: true})` →
+`{url, endpoint, token, adminPin, port, setDown(), setOffline(), blockPost(), loseResponses(n), setLatency(), reset(), run(), sheets(), mails(), requests(), stats(), project, close()}`;
+з `ref: true` ще `srv.ref` → `{id, url, state(), edit(cmd), sheets(), sync()}` і `srv.staffSync` (підсумок першої синхронізації).
+`import { REF_DEMO } from '../tools/dev-server.mjs'` — сам вигаданий довідник (`people`, `positions`, `sentinel` — «чутливі» значення,
+яких на планшеті бути не повинно). `srv.project.globals` — сервіси Apps Script емулятора (напр. змінити `API_TOKEN` у властивостях скрипту).
 
 Тести: `npm test` — ядро і сервер (без встановлень); `npm run test:e2e` — Playwright (глобальний пакет, headless Chromium;
 без Playwright файл пропускається з поясненням); `npm run test:all` — усе. Сценарії e2e: демо-режим (майстер, повна зміна
 оператора, керівник: огляд, річний графік, нова лінія / агрегат / пункт / регламент), віддалений режим через емулятор
 (майстер, записи в аркушах з українськими назвами, «аварія» з чергою й повтором без дублікатів, JSONP, PWA-старт без мережі
-(сервер обриває й запити сервіс-воркера — оболонка лише з кешу), ТО з екрана лінії, анулювання в журналі), захист службових
-адрес емулятора, 360 px без горизонтальної прокрутки, без помилок у консолі.
+(сервер обриває й запити сервіс-воркера — оболонка лише з кешу), ТО з екрана лінії, анулювання в журналі), вхід за PIN
+(вибір лише зі списку, позначки довіри в аркушах, пауза після невірних PIN → «Працювати без підтвердження», PIN і токени
+у сховищах браузера), вхід керівника (окремий `scope`, завершення без дій і коли зміну починає інша людина), обмежене
+«Налаштування пристрою», довідник персоналу (`ref: true`), захист службових адрес емулятора, 360 px без горизонтальної
+прокрутки (і клавіатура PIN на 360×640), без помилок у консолі.

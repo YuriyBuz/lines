@@ -803,6 +803,8 @@ var UI = (function () {
     }
   });
   function isModalOpen() { return stack.length > 0; }
+  /* закрити всі відкриті вікна (як «Скасувати»), верхнє — першим: екран під ними зникає (напр., завершено сеанс керівника) */
+  function closeModals() { stack.slice().reverse().forEach(function (m) { m.close(null); }); }
 
   /* підтвердження: UI.confirm('Текст') або {title, text, html, ok, cancel, danger} → Promise<boolean> */
   function confirm(o) {
@@ -1165,7 +1167,7 @@ var UI = (function () {
     emptyState: emptyState, spinner: spinner, loading: loading, kv: kv,
     bars: bars, stackBar: stackBar, stateBar: stateBar, legend: legend, stateLegend: stateLegend,
     tick: tick, armTapGuard: armTapGuard,
-    modal: modal, isModalOpen: isModalOpen, confirm: confirm, alert: alertBox, prompt: prompt, choose: choose,
+    modal: modal, isModalOpen: isModalOpen, closeModals: closeModals, confirm: confirm, alert: alertBox, prompt: prompt, choose: choose,
     toast: toast, keypad: keypad, menu: menu, table: table, csv: csv, download: download
   };
 })();

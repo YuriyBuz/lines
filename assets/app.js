@@ -288,6 +288,7 @@ var App = (function () {
     bootError = null;
     setState(data);
     if (adminRedraw) adminRedraw();
+    if (pickRedraw) pickRedraw();
     if (!meta || meta.source === 'server') checkSession();
     updateChrome();
     emit('boot', data, meta);
@@ -420,7 +421,8 @@ var App = (function () {
   /* Сеанс оператора — в налаштуваннях пристрою (Api.config().operator):
        {staff_id, name, short_name, position, since, token, exp, level, relogin, asked}
      level: 'pin' — PIN перевірив сервер; 'none' — PIN у людини немає (або його не питають); 'offline' — людину
-     вибрано без зв'язку, PIN не перевірено (записи позначаються). token і exp — з відповіді дії login.
+     вибрано без зв'язку, PIN не перевірено; 'unverified' — сервер відповів, але PIN не перевірив (пауза після
+     невірних спроб, збій). Записи сеансів 'offline' і 'unverified' сервер позначає. token і exp — з відповіді login.
      relogin — сервер перестав приймати токен; asked — підтвердити PIN уже пропонували. Самого PIN тут немає ніколи. */
   function sessionHours() {
     var h = state && state.settings ? Number(state.settings.operator_session_hours) : NaN;
@@ -451,7 +453,7 @@ var App = (function () {
   /* як підтверджено особу в сеансі: 'pin' | 'none' | 'offline' | 'unverified' (токен уже не діє або сеанс старої версії) */
   function sessionLevel(o) {
     if (!o) return '';
-    if (o.relogin || !o.level) return 'unverified';
+    if (o.relogin || !o.level || o.level === 'unverified') return 'unverified';
     return o.level === 'pin' || o.level === 'offline' ? o.level : 'none';
   }
   /* сеанс без підтвердженої особи: записи сервер позначає («офлайн» / «не підтверджено») */
@@ -486,16 +488,19 @@ var App = (function () {
   /* чи питати PIN у цієї людини на планшеті (PIN у неї є, і політика не «не питати») */
   function pinAsked(s) { return !!(s && s.has_pin) && pinPolicy() !== 'off'; }
   function isoOf(v) { var d = UI.toDate(v); return d ? d.toISOString() : ''; }
-  /* сеанс із відповіді login; r = null — сервер не відповів: рівень 'offline' */
-  function sessionOf(s, r, since) {
+  /* сеанс із відповіді login; r = null — сервер входу не підтвердив: рівень level — 'offline' (типово: не було
+     зв'язку) або 'unverified' (сервер відповів, але PIN не перевірив) */
+  function sessionOf(s, r, since, level) {
     var p = (r && r.staff) || s;
     var o = { staff_id: s.id, name: p.name || s.name, short_name: p.short_name || s.short_name || '', position: p.position || s.position || '',
-      since: since || now().toISOString(), level: r ? (r.level === 'pin' ? 'pin' : 'none') : 'offline' };
+      since: since || now().toISOString(), level: r ? (r.level === 'pin' ? 'pin' : 'none') : (level === 'unverified' ? 'unverified' : 'offline') };
     if (r && r.token) { o.token = String(r.token); o.exp = isoOf(r.exp); }
     return o;
   }
-  /* відмови входу, які людина бачить як є (сервер відповів і не пустив); решта помилок — «сервер не перевірив» */
-  var LOGIN_REFUSED = { BAD_PIN: 1, PIN_REQUIRED: 1, PIN_NOT_SET: 1, NO_ACCESS: 1, NOT_FOUND: 1, RATE_LIMIT: 1, RETRY: 1 };
+  /* відмови входу, які людина бачить як є (сервер відповів і не пустив); решта помилок — «сервер не перевірив».
+     RATE_LIMIT сюди не належить: це не відмова людині, а пауза перевірки PIN — працювати можна (див. pausedEntry) */
+  var LOGIN_REFUSED = { BAD_PIN: 1, PIN_REQUIRED: 1, PIN_NOT_SET: 1, NO_ACCESS: 1, NOT_FOUND: 1, RETRY: 1 };
+  function netErr(r) { return !r || r.error === 'NETWORK' || r.error === 'TIMEOUT' || r.error === 'BAD_RESPONSE'; }
   function loginMsg(r) {
     if (r.error === 'BAD_PIN') return 'Невірний PIN';
     return r.message || LinesCore.ERR_MSG[r.error] || 'Не вдалося увійти';
@@ -518,13 +523,15 @@ var App = (function () {
     return p.then(function (v) { return v !== null; });
   }
   /* перевірка особи на сервері. PIN (якщо він є і його питають) — на клавіатурі, відмови сервера видно в ній же.
-     → Promise<{r: відповідь login} | {refused: текст} | {offline: відповідь із помилкою} | null (скасовано)>.
+     → Promise<{r: відповідь login} | {refused: текст} | {paused: відповідь RATE_LIMIT — PIN зараз не перевіряється} |
+       {offline: відповідь із помилкою} | null (скасовано)>.
      Коли відомо, що зв'язку немає, PIN не питаємо (перевірити його нікому): спершу пробний вхід без PIN —
      якщо сервер таки відповів PIN_REQUIRED, клавіатура з'явиться */
   function verifyPerson(s) {
     var n = Api.net(), down = n.mode === 'remote' && (n.online === false || navigator.onLine === false);
     function sort(r) {
       if (r.ok) return { r: r };
+      if (r.error === 'RATE_LIMIT') return { paused: r };
       if (LOGIN_REFUSED[r.error]) return { refused: loginMsg(r) };
       return { offline: r };
     }
@@ -546,19 +553,44 @@ var App = (function () {
     });
   }
   function offlineText(s, r) {
-    var net = !r || r.error === 'NETWORK' || r.error === 'TIMEOUT' || r.error === 'BAD_RESPONSE';
-    if (net) return pinAsked(s) ? 'Немає зв’язку — PIN не перевірено. Записи буде позначено.' : 'Немає зв’язку — вхід не підтверджено сервером. Записи буде позначено.';
+    if (netErr(r)) return pinAsked(s) ? 'Немає зв’язку — PIN не перевірено. Записи буде позначено.' : 'Немає зв’язку — вхід не підтверджено сервером. Записи буде позначено.';
     return 'Сервер не підтвердив вхід (' + (r.message || r.error) + '). Записи буде позначено.';
   }
+  /* людина почала зміну на планшеті. Сеанс керівника іншої людини (чи аварійний) у цій вкладці при цьому завершується:
+     планшет перейшов до інших рук, а «Керівництво» лишилося б відкритим */
+  function enter(sess) {
+    var a = Api.adminInfo();
+    setOperator(sess);
+    // окремим кроком: спершу закриється вікно вибору людини (з результатом), потім — «Керівництво»
+    if (a && !(a.kind === 'staff' && a.staff_id === sess.staff_id)) setTimeout(function () { if (Api.isAdmin()) adminLogout(); }, 0);
+  }
+  /* PIN зараз не перевіряється (сервер відповів RATE_LIMIT: пауза після невірних спроб — на цьому планшеті, у цієї
+     людини чи в усіх). Роботу це не зупиняє: людина може почати зміну без підтвердження — записи сервер позначить
+     «Не підтверджено», а про довгі паузи керівники отримують лист. → Promise<сеанс|null> */
+  function pausedEntry(s, r) {
+    return UI.confirm({ title: 'PIN зараз не перевіряється',
+      text: (r.message || LinesCore.ERR_MSG.RATE_LIMIT) + '. Працювати можна й без підтвердження: кожен запис буде позначено «' +
+        UI.label('auth', 'unverified') + '», і керівник це побачить.',
+      ok: 'Працювати без підтвердження', cancel: 'Скасувати' }).then(function (yes) {
+      if (!yes) return null;
+      var sess = sessionOf(s, null, null, 'unverified');
+      sess.asked = true;                       // підтвердити PIN самі не пропонуємо: пауза ще діє
+      enter(sess);
+      UI.toast('На зміні: ' + sess.name + ' — без підтвердження особи. Записи буде позначено.', { tone: 'warn', ms: 6000 });
+      return sess;
+    });
+  }
   /* вхід людини на планшеті → Promise<сеанс|null> (null — скасовано або сервер відмовив; o.fail(текст) — показати відмову).
-     Сервер недоступний — сеанс рівня 'offline': працювати можна завжди, записи буде позначено */
+     Сервер недоступний — сеанс рівня 'offline'; сервер відповів, але входу не підтвердив (збій, зайнятий) —
+     'unverified': працювати можна завжди, записи буде позначено */
   function signIn(s, o) {
     o = o || {};
     return verifyPerson(s).then(function (v) {
       if (!v) return null;
       if (v.refused) { if (o.fail) o.fail(v.refused); else UI.toast(v.refused, { tone: 'err' }); return null; }
-      var sess = sessionOf(s, v.r || null);
-      setOperator(sess);
+      if (v.paused) return pausedEntry(s, v.paused);
+      var sess = sessionOf(s, v.r || null, null, netErr(v.offline) ? 'offline' : 'unverified');
+      enter(sess);
       if (!v.r) UI.toast(offlineText(s, v.offline), { tone: 'warn', ms: 8000 });
       return sess;
     });
@@ -584,6 +616,7 @@ var App = (function () {
       (o.lock ? '<span class="op-lock" title="Вхід із PIN">' + icon('lock', 18) + '</span>' : '') + '</button>';
   }
   /* вікно вибору оператора (завжди показується): лише люди зі списку персоналу з доступом до ліній. → Promise<сеанс|null> */
+  var pickRedraw = null;
   function chooseOperator(lineId) {
     if (!state) return Promise.resolve(null);
     var cur = operator(), ln = lineId ? line(lineId) : null, S = state.settings || {};
@@ -591,26 +624,42 @@ var App = (function () {
     function btn(sub) {
       return function (s) { return personBtn(s, { on: !!cur && cur.staff_id === s.id, lock: pinAsked(s), sub: s[sub] || (sub === 'position' ? UI.label('role', s.role) : '') }); };
     }
-    var list = (P.own.length ? '<div class="op-grid" data-group="own">' + P.own.map(btn('position')).join('') + '</div>' : '') +
-      P.groups.map(function (g) {
-        return '<div class="section-title">' + esc(g.title) + '</div><div class="op-grid">' + g.list.map(btn('department')).join('') + '</div>';
-      }).join('');
-    if (!list) {
-      list = '<div class="op-pick-empty">' + icon('users', 30) + '<p>' + esc(!P.total
+    function listHtml() {
+      var h = (P.own.length ? '<div class="op-grid" data-group="own">' + P.own.map(btn('position')).join('') + '</div>' : '') +
+        P.groups.map(function (g) {
+          return '<div class="section-title">' + esc(g.title) + '</div><div class="op-grid">' + g.list.map(btn('department')).join('') + '</div>';
+        }).join('');
+      if (h) return h;
+      S = (state && state.settings) || {};
+      return '<div class="op-pick-empty">' + icon('users', 30) + '<p>' + esc(!P.total
         ? (S.staff_ref ? 'У довіднику персоналу немає людей із доступом до роботи на лініях. Список і ролі керівник оновлює в розділі «Персонал».'
           : 'Список персоналу порожній. Людей додає керівник у розділі «Персонал».')
         : 'До цієї лінії нікого не допущено: усі люди закріплені за іншими лініями. Змінити це може керівник у розділі «Персонал».') + '</p>' +
         '<a class="btn" href="#/m/staff" data-close>' + icon('shield', 20) + '<span>Керівництво → Персонал</span></a></div>';
     }
+    var list = listHtml();
     var m = UI.modal({
       title: 'Хто працює' + (ln ? ' на лінії' : '') + '?', size: 'lg', className: 'modal-operator',
-      body: '<div class="op-pick">' + (ln ? '<p class="op-line">Лінія: <b>' + esc(ln.name) + '</b></p>' : '') + list + '</div>',
+      body: '<div class="op-pick">' + (ln ? '<p class="op-line">Лінія: <b>' + esc(ln.name) + '</b></p>' : '') + '<div data-op-list>' + list + '</div></div>',
       actions: [cur ? { label: 'Завершити зміну', icon: 'logout', tone: 'ghost', value: '__out' } : null, { label: 'Скасувати', tone: 'ghost', value: null }]
     });
     var busy = false;
+    // надійшов свіжий список персоналу (людину додали, вимкнули, задали PIN) — відкрите вікно показує його одразу
+    var redraw = function () {
+      if (busy || !state) return;
+      P = pickList(lineId);
+      var box = m.body.querySelector('[data-op-list]'), html = listHtml();
+      if (box && html !== list) { list = html; box.innerHTML = html; }
+    };
+    pickRedraw = redraw;
     UI.delegate(m.body, 'click', '[data-staff]', function (e, b) {
+      if (busy) return;
       var s = staff(b.getAttribute('data-staff'));
-      if (!s || busy) return;
+      if (!s || s.active === false || s.can_use === false) {
+        redraw();
+        m.setError('Цієї людини вже немає в списку персоналу з доступом до ліній — список оновлено.');
+        return;
+      }
       busy = true;
       m.setError('');
       m.setBusy(true);
@@ -621,8 +670,9 @@ var App = (function () {
       });
     });
     return m.result.then(function (v) {
+      if (pickRedraw === redraw) pickRedraw = null;
       if (v === '__out') { signOut(); return null; }
-      if (v && v.level !== 'offline') UI.toast('На зміні: ' + v.name, { tone: 'ok', ms: 2200 });
+      if (v && !unconfirmed(v)) UI.toast('На зміні: ' + v.name, { tone: 'ok', ms: 2200 });      // про непідтверджений вхід уже сказано
       return v || null;
     });
   }
@@ -667,6 +717,7 @@ var App = (function () {
       var c = Api.config().operator;
       if (!v || !c || c.staff_id !== staffId) return null;
       if (v.refused) { UI.toast(v.refused, { tone: 'err' }); return null; }
+      if (v.paused) { UI.toast(loginMsg(v.paused) + '. Записи й далі позначаються як непідтверджені.', { tone: 'warn', ms: 8000 }); return null; }
       if (!v.r) { UI.toast(offlineText(s, v.offline), { tone: 'warn' }); return null; }      // сеанс лишається, як був
       var sess = sessionOf(s, v.r, c.since);
       setOperator(sess);
@@ -676,11 +727,14 @@ var App = (function () {
   }
 
   /* ------------------------------ керівник ------------------------------ */
-  /* Вхід до «Керівництва». Сеанс керівника живе до закриття вкладки (Api: sessionStorage) і окремо від сеансу
-     оператора: планшети ліній спільні, тож вхід оператора — навіть із PIN і правами керівника — «Керівництво» не
-     відкриває, а вхід керівника не змінює, хто на зміні. Є чинний сеанс керівника — одразу true; інакше вікно
+  /* Вхід до «Керівництва». Сеанс керівника живе у вкладці (Api: sessionStorage) і окремо від сеансу оператора:
+     планшети ліній спільні, тож вхід оператора — навіть із PIN і правами керівника — «Керівництво» не відкриває
+     (сервер дає права лише токену окремого входу зі scope 'admin'), а вхід керівника не змінює, хто на зміні.
+     Сеанс завершується сам: без дій у вкладці (ADMIN_IDLE_MIN хв), зі строком токена, а також коли на планшеті
+     починає зміну інша людина (enter). Є чинний сеанс керівника — одразу true; інакше вікно
      «Вхід для керівництва»: людина зі списку (can_admin) → її PIN (перевіряє сервер, потрібна відповідь admin:true)
      або «Аварійний вхід (PIN власника)». → Promise<boolean> */
+  var ADMIN_IDLE_MIN = Math.round(Api.options.adminIdleMs / 60000);
   var adminAsk = null;
   function requireAdmin(o) {
     if (Api.isAdmin()) return Promise.resolve(true);
@@ -743,17 +797,23 @@ var App = (function () {
   function managerPin(s) {
     return pinPad('manager', { title: s.name, text: 'Введіть свій PIN', hint: pinHint(s),
       onSubmit: function (pin) {
+        var noRights = function () {
+          return 'У вас немає доступу до «Керівництва» — його дає ' +
+            (state && state.settings && state.settings.staff_ref ? 'роль у довіднику персоналу' : 'роль «Керівник» у розділі «Персонал»');
+        };
         return Api.managerLogin(s.id, pin).then(function (r) {
+          // права щойно забрали (список на планшеті ще старий): сервер відмовляє у вході в «Керівництво»
+          if (r.error === 'NO_ACCESS') return noRights();
           if (r.ok) {
             if (r.admin && Api.isAdmin()) return true;
-            if (r.caps && r.caps.admin === false) {
-              return 'У вас немає доступу до «Керівництва» — його дає ' +
-                (state && state.settings && state.settings.staff_ref ? 'роль у довіднику персоналу' : 'роль «Керівник» у розділі «Персонал»');
-            }
+            if (r.caps && r.caps.admin === false) return noRights();
             if (r.level !== 'pin') return 'До «Керівництва» входять лише з власним PIN, а PIN для вас не задано';
             return 'Особистий вхід керівника на цьому сервері не налаштовано — скористайтеся аварійним входом (PIN власника)';
           }
           if (r.error === 'NETWORK' || r.error === 'TIMEOUT') return 'Немає зв’язку з сервером — вхід неможливий';
+          if (r.error === 'LOCKED') return 'Сервер зараз зайнятий — спробуйте ще раз за кілька секунд';
+          // пауза після невірних PIN: на лінії людина працює й без підтвердження, у «Керівництво» — ні
+          if (r.error === 'RATE_LIMIT') return loginMsg(r) + '. Доти — аварійний вхід (PIN власника)';
           return loginMsg(r);
         });
       } });
@@ -767,6 +827,8 @@ var App = (function () {
           if (r.ok) return true;
           if (r.error === 'ADMIN_REQUIRED') return 'Невірний PIN власника';
           if (r.error === 'NETWORK' || r.error === 'TIMEOUT') return 'Немає зв’язку з сервером — вхід неможливий';
+          if (r.error === 'LOCKED') return 'Сервер зараз зайнятий — спробуйте ще раз за кілька секунд';
+          if (r.error === 'RATE_LIMIT') return 'Забагато невірних PIN власника — аварійний вхід тимчасово призупинено. Зняти паузу: меню таблиці «Облік ліній → Зняти паузи входу»';
           return r.message || 'Не вдалося перевірити PIN';
         });
       } });
@@ -778,9 +840,20 @@ var App = (function () {
   }
   function adminLogout() {
     Api.adminLogout();
+    adminGone('Вихід із режиму керівника');
+  }
+  /* сеанс керівника завершено (вихід, без дій, строк): дані «Керівництва» й відкритий майстер підключення з екрана
+     прибираємо — разом із вікнами поверх них */
+  function inAdminArea() {
+    if (!current) return false;
+    if (current.m && /^\/m(\/|$)/.test(current.m.r.src)) return true;
+    return !!current.ctx && current.ctx.path === '/setup' && !!Api.config().mode;
+  }
+  function adminGone(text) {
     emit('admin', false);
-    UI.toast('Вихід із режиму керівника', { tone: 'info', ms: 2200 });
-    if (current && current.m && /^\/m(\/|$)/.test(current.m.r.src)) go('#/', { replace: true });
+    updateChrome();
+    if (inAdminArea()) { UI.closeModals(); go('#/', { replace: true }); }
+    if (text) UI.toast(text, { tone: 'info', ms: 4000 });
   }
 
   /* ------------------------------ черга синхронізації ------------------------------ */
@@ -1003,8 +1076,12 @@ var App = (function () {
   }
 
   /* ---------- #/setup — майстер налаштування пристрою ---------- */
-  /* налаштований пристрій змінює підключення лише керівник (вхід із PIN). Якщо сервер недоступний або токен уже
-     невірний, PIN перевірити неможливо — тоді можна продовжити без входу (чинний токен майстер не показує). */
+  /* Налаштований пристрій змінює підключення лише керівник (вхід із PIN). Якщо сервер недоступний або токен уже
+     невірний, PIN перевірити неможливо — тоді майстер відкривається без входу, але ОБМЕЖЕНИЙ: можна ввести новий
+     токен для того самого сервера, назву пристрою, лінію й тему. Режим і адресу сервера так змінити не можна —
+     інакше досить вимкнути на планшеті мережу, щоб перевести його в демо чи на чужий сервер, куди люди потім
+     вводили б свої PIN. Адресу без входу відкриває лише чинний токен доступу цього планшета (його знає власник
+     таблиці: меню «Показати токен і PIN») */
   var setupOpen = false;
   function setupGate(host, onOpen) {
     function draw() {
@@ -1012,7 +1089,8 @@ var App = (function () {
       host.innerHTML = '<div class="wiz"><section class="wiz-card"><h1>Налаштування пристрою</h1>' +
         '<p class="lead">Змінювати підключення цього планшета може лише керівництво — потрібен вхід керівника.</p>' +
         (down ? '<div class="box warn">' + icon('cloudOff') + (n.paused ? 'Сервер не приймає токен цього пристрою' : 'Немає зв’язку з сервером') +
-          ', тому PIN перевірити неможливо. Підключення можна змінити й без входу — чинний токен при цьому не показується.</div>' : '') +
+          ', тому PIN перевірити неможливо. Без входу можна ввести новий токен доступу, змінити назву пристрою й лінію; ' +
+          'адресу сервера й режим — лише після входу керівника або з чинним токеном доступу.</div>' : '') +
         '<div class="wiz-foot"><button type="button" class="btn ghost" data-g="back">' + icon('back') + '<span>Назад</span></button>' +
         '<div class="btn-row">' + (down ? '<button type="button" class="btn" data-g="skip">' + icon('edit') + '<span>Змінити без входу</span></button>' : '') +
         '<button type="button" class="btn primary lg" data-g="login">' + icon('lock') + '<span>Увійти як керівник</span></button></div></div></section></div>';
@@ -1032,19 +1110,23 @@ var App = (function () {
   }
   function setupView(params, host) {
     setTitle('Налаштування пристрою');
-    var c0 = Api.config();
-    if (c0.mode && !Api.isAdmin() && !setupOpen) {
-      setupGate(host, function () { setupOpen = true; render('refresh'); });
-      return;
+    var c0 = Api.config(), limited = false;
+    if (c0.mode && !Api.isAdmin()) {
+      if (!setupOpen) {
+        setupGate(host, function () { setupOpen = true; render('refresh'); });
+        return;
+      }
+      limited = c0.mode === 'remote';                 // без входу керівника — обмежений майстер
     }
     setupOpen = false;
-    return setupWizard(host);
+    return setupWizard(host, limited);
   }
-  function setupWizard(host) {
+  /* limited — майстер відкрито без входу керівника: режим і адреса сервера незмінні, доки не введено чинний токен */
+  function setupWizard(host, limited) {
     var c = Api.config();
     // чинний токен у поле НЕ підставляємо: порожнє поле = «залишити поточний» (лише для тієї самої адреси)
     var keepTok = c.mode === 'remote' && !!c.token;
-    var d = { step: 1, mode: c.mode || '', endpoint: c.endpoint || '', token: '', device: c.device || '',
+    var d = { step: limited ? 2 : 1, mode: c.mode || '', endpoint: c.endpoint || '', token: '', device: c.device || '',
       pinned_line: c.pinned_line || '', theme: theme(), boot: null, test: null, busy: false, demo: null };
     if (c.mode && state) d.boot = state;
     var first = !c.mode;
@@ -1087,7 +1169,10 @@ var App = (function () {
           ' · версія сервера ' + esc(t.version || '—') + (t.transport === 'jsonp' ? ' · резервний канал (JSONP)' : '') + '</div>';
       } else if (t) res = '<div class="box err">' + icon('alert') + esc(t.message || 'Не вдалося підключитися') + '</div>';
       return '<h1>Підключення до таблиці</h1><p class="lead">Адресу веб-застосунку й токен показує меню таблиці <b>«Облік ліній → Показати токен і PIN»</b>.</p>' +
-        UI.field.url({ name: 'endpoint', label: 'Адреса веб-застосунку (/exec)', value: d.endpoint, required: true, placeholder: 'https://script.google.com/macros/s/…/exec', attrs: { spellcheck: 'false', autocapitalize: 'off' } }) +
+        (limited ? '<div class="box info" data-w-lim style="margin-bottom:16px">' + icon('lock') + 'Без входу керівника тут можна ввести лише новий токен для цього самого сервера.' +
+          '<div class="btn-row" style="margin-top:10px"><button type="button" class="btn sm" data-w="unlock">' + icon('edit', 18) + '<span>Сервер переїхав на іншу адресу</span></button></div></div>' : '') +
+        UI.field.url({ name: 'endpoint', label: 'Адреса веб-застосунку (/exec)', value: d.endpoint, required: true, placeholder: 'https://script.google.com/macros/s/…/exec',
+          attrs: limited ? { spellcheck: 'false', autocapitalize: 'off', readonly: 'readonly' } : { spellcheck: 'false', autocapitalize: 'off' } }) +
         UI.field.password({ name: 'token', label: 'Токен доступу', value: d.token, required: !keepTok, autocomplete: 'off',
           placeholder: keepTok ? 'залишити поточний токен' : '24 символи', hint: keepTok ? 'Порожнє поле — залишити чинний токен (для тієї самої адреси).' : '',
           attrs: { spellcheck: 'false', autocapitalize: 'off', autocorrect: 'off' } }) +
@@ -1129,8 +1214,25 @@ var App = (function () {
     }
     function readInputs() {
       var v = UI.readForm(host);
-      if (v.endpoint !== undefined) { if (v.endpoint !== d.endpoint || v.token !== d.token) d.test = null; d.endpoint = v.endpoint; d.token = v.token; }
+      if (v.endpoint !== undefined) {
+        if (limited) v.endpoint = c.endpoint;           // поле лише для читання — і значення з нього теж не беремо
+        if (v.endpoint !== d.endpoint || v.token !== d.token) d.test = null;
+        d.endpoint = v.endpoint; d.token = v.token;
+      }
       if (v.device !== undefined) { d.device = v.device; d.pinned_line = v.pinned_line || ''; }
+    }
+    /* зняти обмеження без входу керівника: чинний токен доступу цього планшета (його показує меню таблиці) */
+    function unlock() {
+      UI.prompt({ title: 'Змінити адресу сервера', label: 'Чинний токен доступу цього планшета', required: true, ok: 'Продовжити',
+        text: 'Адресу сервера й режим змінює керівник після входу. Якщо вхід неможливий (сервер переїхав), введіть токен доступу, ' +
+          'з яким цей планшет працював досі: його показує меню таблиці «Облік ліній → Показати токен і PIN».' }).then(function (v) {
+        if (v === null || !current || !current.ctx || current.ctx.host !== host) return;
+        if (!c.token || v.replace(/\s+/g, '') !== c.token) { UI.toast('Токен не збігається з чинним токеном цього планшета', { tone: 'err' }); return; }
+        limited = false;
+        readInputs();
+        draw();
+        UI.toast('Адресу сервера й режим можна змінити', { tone: 'ok', ms: 2500 });
+      });
     }
     function test() {
       readInputs();
@@ -1174,6 +1276,7 @@ var App = (function () {
       if (!d.device) errs.device = 'Вкажіть назву пристрою';
       if (UI.setErrors(host, errs)) return;
       var before = Api.target();
+      if (limited) { d.mode = c.mode; d.endpoint = c.endpoint; }
       var cfgPatch = { mode: d.mode, device: d.device, pinned_line: d.pinned_line, theme: d.theme };
       if (d.mode === 'remote') { cfgPatch.endpoint = d.endpoint; cfgPatch.token = tokenToUse(); }
       Api.saveConfig(cfgPatch);
@@ -1192,6 +1295,7 @@ var App = (function () {
       }
       var mc = e.target.closest('[data-mode]');
       if (mc) {
+        if (limited) return;
         if (d.mode !== mc.getAttribute('data-mode')) { d.mode = mc.getAttribute('data-mode'); d.boot = null; d.test = null; d.demo = null; }
         draw();
         return;
@@ -1200,11 +1304,12 @@ var App = (function () {
       if (!b || b.disabled) return;
       var a = b.getAttribute('data-w');
       if (a === 'test') test();
+      else if (a === 'unlock') unlock();
       else if (a === 'reseed') {
         UI.confirm({ title: 'Почати з нових демо-даних?', text: 'Усі зміни в демо-даних на цьому пристрої буде стерто.', ok: 'Стерти й створити заново', danger: true })
           .then(function (y) { if (y) prepareDemo(true); });
       } else if (a === 'back') {
-        if (d.step === 1) { back('#/'); return; }
+        if (d.step === 1 || (limited && d.step === 2)) { back(limited ? '#/device' : '#/'); return; }
         readInputs(); d.step--; draw();
       } else if (a === 'next') {
         readInputs();
@@ -1385,6 +1490,9 @@ var App = (function () {
     var mark = function (e) { if (viewEl && viewEl.contains(e.target) && e.target.closest && e.target.closest('[data-track-dirty]')) dirty = true; };
     document.addEventListener('input', mark);
     document.addEventListener('change', mark);
+    // дії людини у вкладці продовжують сеанс керівника; без дій він завершується сам (Api: adminIdleMs)
+    var touch = function () { Api.adminTouch(); };
+    ['pointerdown', 'keydown', 'wheel', 'touchstart'].forEach(function (ev) { document.addEventListener(ev, touch, { capture: true, passive: true }); });
   }
   function start() {
     if (started) return;
@@ -1399,12 +1507,20 @@ var App = (function () {
     // сервер перестав приймати токен сеансу (Api зняв його) — показати це й один раз запропонувати ввести PIN
     Api.on('operator', function (e) { updateChrome(); emit('operator', operator()); if (e && e.relogin) offerConfirm(true); });
     Api.on('ack', onAck);
+    // інша вкладка цього ж планшета змінила налаштування пристрою (хто на зміні, тема) — показати це й тут
+    Api.on('config', function (c, meta) { if (meta && meta.remote) { updateChrome(); emit('operator', operator()); } });
     Api.on('error', function (e) {
       if (e && e.rejected) UI.toast('Сервер відхилив запис: ' + (e.message || e.error), { tone: 'err', action: { label: 'Деталі', onClick: showQueue } });
       else if (e && e.error === 'STORAGE_FULL') UI.toast(e.message, { tone: 'err', ms: 10000, action: { label: 'Деталі', onClick: showQueue } });
     });
     Api.on('admin', function (e) {
       if (!e || !e.required) return;
+      // сеанс завершився сам (без дій у вкладці або минув строк входу): людини поруч може не бути — не питаємо PIN, а
+      // прибираємо «Керівництво» з екрана
+      if (e.reason === 'idle' || e.reason === 'expired') {
+        adminGone(e.reason === 'idle' ? 'Вхід керівника завершено: ' + ADMIN_IDLE_MIN + ' хв без дій на цьому пристрої' : 'Строк входу керівника минув — увійдіть ще раз');
+        return;
+      }
       if (current && current.m && /^\/m(\/|$)/.test(current.m.r.src)) {
         UI.toast('Вхід керівника більше не діє — увійдіть ще раз', { tone: 'warn' });
         // права могли щойно змінитися (роль у довіднику, режим персоналу) — список у вікні входу має бути свіжим
@@ -1415,7 +1531,9 @@ var App = (function () {
     window.addEventListener('hashchange', onHashChange);
     window.addEventListener('beforeunload', function (e) { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
     document.addEventListener('visibilitychange', function () {
-      if (document.visibilityState === 'visible' && Api.target() && Date.now() - lastAttempt > 20000) refresh();
+      if (document.visibilityState !== 'visible') return;
+      Api.isAdmin();                                // планшет «прокинувся»: сеанс керівника міг уже завершитися
+      if (Api.target() && Date.now() - lastAttempt > 20000) refresh();
     });
     window.addEventListener('online', function () { if (Api.target()) refresh({ noFlush: true }); });
     window.addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); installEvt = e; });
@@ -1425,6 +1543,7 @@ var App = (function () {
       UI.tick(document.body);
       if (staleView && !dirty && !UI.isModalOpen() && current && current.m && !current.ctrl) rerenderKeepScroll();
       if (++ticks % 60 === 0) { var had = !!Api.config().operator; if (had && !operator()) updateChrome(); }
+      if (ticks % 15 === 0) Api.isAdmin();          // сеанс керівника: чи не минув строк / час без дій (подія 'admin')
     }, 1000);
     registerSW();
 

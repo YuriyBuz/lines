@@ -441,6 +441,8 @@ a.tile:hover{border-color:var(--line-strong);background:var(--panel-2)}
 .inp:hover{border-color:var(--muted)}
 .inp:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft);outline:none}
 .inp.num{font-family:var(--f-mono)}
+.inp[readonly]{color:var(--muted);background:var(--panel-2);cursor:default}
+.inp[readonly]:hover{border-color:var(--line)}
 textarea.inp{min-height:96px;resize:vertical}
 select.inp{
   appearance:none;-webkit-appearance:none;padding-right:44px;
@@ -779,6 +781,27 @@ table.tbl tr.tbl-empty td{text-align:center;color:var(--dim);padding:28px}
 }
 
 /* ================= ДОСТУПНІСТЬ / ДРУК ================= */
+/* низькі екрани (телефон 360×640, планшет в альбомній орієнтації): клавіатура PIN має вміщатися разом із рядком
+   відмови — інакше нижній ряд клавіш (C, 0, ⌫) ховається під ним і його доводиться прокручувати */
+@media (max-height:720px){
+  .kp{gap:10px}
+  .kp-display{min-height:56px;padding:4px 16px}
+  .kp-display .kp-val{min-height:36px}
+  .kp-keys{gap:8px}
+  .kp-key{min-height:52px;font-size:26px}
+}
+@media (max-height:600px){
+  .kp{gap:8px}
+  .kp-display{min-height:48px;font-size:30px}
+  .kp-display .kp-val{min-height:32px}
+  .kp-keys{gap:6px}
+  .kp-key{min-height:46px;font-size:24px}
+  .modal-keypad .modal-head{min-height:50px}
+  .modal-keypad .modal-body{padding-top:10px;padding-bottom:10px}
+  .modal-keypad .modal-foot{padding-top:8px;padding-bottom:8px}
+}
+/* поки показано відмову, підказку під клавіатурою ховаємо: місце потрібне клавішам (відмова каже важливіше) */
+.modal-keypad:has(.modal-err:not([hidden])) .kp-hint{display:none}
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition:none!important;scroll-behavior:auto!important}
 }

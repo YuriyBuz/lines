@@ -15,11 +15,13 @@ var Api = (function () {
   'use strict';
 
   var K = { cfg: 'fl_lines_v1', queue: 'fl_lines_queue', rejected: 'fl_lines_rejected', boot: 'fl_lines_boot',
-    skew: 'fl_lines_skew', admin: 'fl_lines_admin', transport: 'fl_lines_transport' };
+    skew: 'fl_lines_skew', admin: 'fl_lines_admin', adminAt: 'fl_lines_admin_at', transport: 'fl_lines_transport' };
   /* параметри (можна змінювати в тестах) */
   var opts = { timeout: 30000, writeWait: 4000, batchMax: 20, backoff: [5, 15, 30, 60, 120], jsonpMaxUrl: 7500,
     skewMaxRtt: 30000, skewStaleMs: 6 * 3600000, restampMs: 60000, probeTimeout: 10000, ackKeepMs: 5 * 60000,
-    postReprobeMs: 5 * 60000, postReprobeForceMs: 20000, loginTimeout: 15000 };
+    postReprobeMs: 5 * 60000, postReprobeForceMs: 20000, loginTimeout: 15000,
+    adminIdleMs: 15 * 60000,      // сеанс керівника завершується сам після стількох мс без дій у вкладці (0 — ніколи)
+    lockedRetries: 2, lockedRetryMs: 1500 };   // повтори запиту з PIN, який сервер не виконав (LOCKED)
   var ACT = LinesCore.ACTIONS;
   var QUEUEABLE = { event: 1, checklist: 1, work: 1, reading: 1 };
   var PERMANENT = { BAD_REQUEST: 1, NOT_FOUND: 1, UNKNOWN_ACTION: 1, ADMIN_REQUIRED: 1 };
@@ -309,22 +311,45 @@ var Api = (function () {
   }
 
   /* ------------------------------ виклик дії ------------------------------ */
-  /* Сеанс керівника — до закриття вкладки (sessionStorage 'fl_lines_admin'):
+  /* Сеанс керівника — у вкладці (sessionStorage 'fl_lines_admin'):
        • аварійний PIN власника — рядок, як і раніше (надсилається в полі admin);
-       • особистий вхід — JSON {staff_id, name, token, exp}: токен із дії login (PIN працівника НЕ зберігається),
-         надсилається в полі op_token на верхньому рівні запиту.
+       • особистий вхід — JSON {staff_id, name, token, exp}: токен із дії login зі scope 'admin' (PIN працівника НЕ
+         зберігається), надсилається в полі op_token на верхньому рівні запиту.
+     Сеанс завершується сам: коли минув строк токена (сервер дає не більше 8 год) або після opts.adminIdleMs без дій
+     людини у вкладці — планшети ліній спільні, а вкладка відкрита тижнями. Час останньої дії (sessionStorage
+     'fl_lines_admin_at') оновлює Api.adminTouch() — застосунок викликає її на кожен дотик і клавішу.
+     Завершений так сеанс — подія 'admin' {required: true, reason: 'idle' | 'expired'}.
      → {kind:'pin', pin} | {kind:'staff', staff_id, name, token, exp} | null */
   function adminSession() {
     var v = ssGet(K.admin);
     if (!v) return null;
+    var at = Number(ssGet(K.adminAt)) || 0, t = Date.now();
+    if (!at) ssSet(K.adminAt, String(t));                         // сеанс, розпочатий попередньою версією застосунку
+    else if (opts.adminIdleMs > 0 && (t - at > opts.adminIdleMs || t < at - 60000)) return adminDrop('idle');
     if (v.charAt(0) !== '{') return { kind: 'pin', pin: v };
     var o = null;
     try { o = JSON.parse(v); } catch (e) { o = null; }
-    if (!o || !o.token || !o.staff_id) { ssSet(K.admin, null); return null; }
+    if (!o || !o.token || !o.staff_id) { adminClear(); return null; }
     var exp = o.exp ? Date.parse(o.exp) : NaN;
-    if (!isNaN(exp) && exp <= now().getTime()) { ssSet(K.admin, null); return null; }      // строк входу минув
+    if (!isNaN(exp) && exp <= now().getTime()) return adminDrop('expired');                  // строк входу минув
     return { kind: 'staff', staff_id: String(o.staff_id), name: String(o.name || ''), token: String(o.token), exp: o.exp || '' };
   }
+  function adminClear() { ssSet(K.admin, null); ssSet(K.adminAt, null); }
+  /* сеанс керівника завершився сам → null; подія — окремим кроком (сеанс перевіряють і під час малювання екрана) */
+  function adminDrop(reason) {
+    adminClear();
+    setTimeout(function () { emit('admin', { required: true, reason: reason }); }, 0);
+    return null;
+  }
+  /* людина щось робить у вкладці: сеанс керівника (якщо він ще чинний) триває далі. Запис — не частіше раза на 5 с */
+  var touchedAt = 0;
+  function adminTouch() {
+    var t = Date.now();
+    if (t - touchedAt < 5000 && t >= touchedAt) return;
+    touchedAt = t;
+    if (adminSession()) ssSet(K.adminAt, String(t));
+  }
+  function adminStart(value) { ssSet(K.admin, value); touchedAt = Date.now(); ssSet(K.adminAt, String(touchedAt)); emit('admin', { admin: true }); }
   /* Api.call(action, params, {admin:true, timeout}) → Promise<відповідь>; вхід керівника (аварійний PIN або токен
      особистого входу) додається автоматично до ADMIN-дій (і до будь-якої дії з {admin:true}).
      op_token на верхньому рівні запиту сервер читає як «хто діє» (і може дати права керівника), тому там буває
@@ -344,14 +369,16 @@ var Api = (function () {
         else if (a) req.op_token = a.token;
       }
     }
-    var t0 = Date.now();
-    return send(req, o).then(function (r) {
+    var t0 = 0, once = function () { t0 = Date.now(); return send(assign({}, req), o); };
+    // запит з аварійним PIN сервер виконує лише під коротким блокуванням; зайняте — LOCKED (не виконано нічого):
+    // читання повторюємо самі, щоб «Керівництво» не показувало помилку через чужий запис
+    return (req.admin && !info.write ? lockedRetry(once) : once()).then(function (r) {
       r = after(action, r, t0);
       /* Дані просили з правами керівника (bootstrap для «Керівництва»), а сервер відповів без них: вхід перестав
          діяти (роль відібрано, людину вимкнено, змінено режим персоналу). bootstrap у такому разі не помилка —
          сервер просто віддає дані для планшета; для застосунку це те саме, що ADMIN_REQUIRED */
       if (o.admin && !info.admin && r.ok && r.admin === false) {
-        if (ssGet(K.admin)) { ssSet(K.admin, null); emit('admin', { required: true }); }
+        if (ssGet(K.admin)) { adminClear(); emit('admin', { required: true }); }
         return err('ADMIN_REQUIRED');
       }
       return r;
@@ -372,28 +399,40 @@ var Api = (function () {
       emit('net', netInfo());
       setTimeout(function () { flush(true); }, 0);
     }
-    if (r.error === 'ADMIN_REQUIRED' && ssGet(K.admin)) { ssSet(K.admin, null); emit('admin', { required: true }); }
+    if (r.error === 'ADMIN_REQUIRED' && ssGet(K.admin)) { adminClear(); emit('admin', { required: true }); }
     return r;
   }
+  /* LOCKED — сервер був зайнятий іншим записом і цей запит не виконав узагалі (PIN не перевірено, спроба не
+     зарахована): повторюємо кілька разів із паузою. Значення PIN при цьому лишається тільки в пам'яті виклику */
+  function lockedRetry(fn, left) {
+    if (left === undefined) left = opts.lockedRetries;
+    return fn().then(function (r) {
+      if (!r || r.error !== 'LOCKED' || left <= 0) return r;
+      return new Promise(function (res) { setTimeout(res, opts.lockedRetryMs); }).then(function () { return lockedRetry(fn, left - 1); });
+    });
+  }
 
-  /* вхід працівника (дія login): PIN перевіряє сервер → {ok, token, exp, level:'pin'|'none', staff, caps, admin}
+  /* вхід працівника (дія login): PIN перевіряє сервер → {ok, token, exp, level:'pin'|'none', scope, staff, caps, admin}
      або {ok:false, error: BAD_PIN | PIN_REQUIRED | PIN_NOT_SET | NO_ACCESS | NOT_FOUND | RATE_LIMIT | RETRY | NETWORK | TIMEOUT…}.
+     RATE_LIMIT — PIN зараз не перевіряється (пауза після невірних спроб): у відповіді until (до коли) і locked.
      PIN живе лише в цьому запиті: його немає ні в налаштуваннях, ні в черзі, ні в журналах; запит не стає в чергу
-     і сам не повторюється (RETRY — канал зв'язку змінився, PIN треба ввести ще раз). o.timeout — свій час очікування */
+     (RETRY — канал зв'язку змінився, PIN треба ввести ще раз; LOCKED — сервер був зайнятий і PIN не перевіряв:
+     запит повторюється сам, lockedRetry). o.timeout — свій час очікування; o.scope: 'admin' — вхід у «Керівництво» */
   function staffLogin(staffId, pin, o) {
     var p = { staff_id: String(staffId === null || staffId === undefined ? '' : staffId) };
     if (pin !== undefined && pin !== null && String(pin) !== '') p.pin = String(pin);
-    return call('login', p, { timeout: (o && o.timeout) || opts.loginTimeout });
+    if (o && o.scope) p.scope = String(o.scope);
+    return lockedRetry(function () { return call('login', p, { timeout: (o && o.timeout) || opts.loginTimeout }); });
   }
   function isoOf(v) { var d = v instanceof Date ? v : new Date(v); return v && !isNaN(d.getTime()) ? d.toISOString() : ''; }
-  /* особистий вхід керівника: login із PIN; сеанс керівника створюється, лише якщо сервер відповів admin:true
-     (роль дає доступ до «Керівництва» і вхід був саме з PIN). Сеанс оператора на планшеті при цьому не змінюється */
+  /* особистий вхід керівника: окремий запит login зі scope 'admin' (лише керівник і лише з PIN) — тільки його токен
+     дає права керівника; токен входу на лінії (сеанс оператора) їх не дає ніколи. Сеанс керівника створюється, лише
+     якщо сервер відповів admin:true. Сеанс оператора на планшеті при цьому не змінюється */
   function managerLogin(staffId, pin) {
-    return staffLogin(staffId, pin).then(function (r) {
+    return staffLogin(staffId, pin, { scope: 'admin' }).then(function (r) {
       if (r && r.ok && r.admin && r.token) {
         var st = r.staff || {};
-        ssSet(K.admin, JSON.stringify({ staff_id: String(st.id || staffId), name: String(st.name || ''), token: String(r.token), exp: isoOf(r.exp) }));
-        emit('admin', { admin: true });
+        adminStart(JSON.stringify({ staff_id: String(st.id || staffId), name: String(st.name || ''), token: String(r.token), exp: isoOf(r.exp) }));
       }
       return r;
     });
@@ -401,11 +440,11 @@ var Api = (function () {
   /* аварійний вхід: PIN власника перевіряється дією admin_check і запам’ятовується на сеанс (sessionStorage) */
   function adminLogin(pin) {
     return call('admin_check', {}, { pin: String(pin || '') }).then(function (r) {
-      if (r.ok) { ssSet(K.admin, String(pin)); emit('admin', { admin: true }); }
+      if (r.ok) adminStart(String(pin));
       return r;
     });
   }
-  function adminLogout() { ssSet(K.admin, null); emit('admin', { admin: false }); }
+  function adminLogout() { adminClear(); emit('admin', { admin: false }); }
   function isAdmin() { return !!adminSession(); }
   /* хто увійшов до «Керівництва»: {kind:'pin'} — аварійний PIN власника; {kind:'staff', staff_id, name, exp} — особисто */
   function adminInfo() {
@@ -485,7 +524,8 @@ var Api = (function () {
   var again = 0;            // запит на надсилання під час активного: 1 — звичайний, 2 — негайний (force)
   var recentAcks = [];
 
-  /* Api.write(action, params, {wait}) — дія оператора (event | checklist | work | reading) через чергу.
+  /* Api.write(action, params, {wait, as}) — дія оператора (event | checklist | work | reading) через чергу.
+     as: 'manager' — запис із розділу «Керівництво»: особу підтверджує сеанс керівника (див. stampIdentity).
      Задає id та ts (з поправкою годинника), якщо їх немає. → Promise:
        {ok:true, queued:false, op, data}  — сервер підтвердив (data — відповідь дії; data.duplicate — повтор);
        {ok:true, queued:true, op}         — збережено в черзі, надішлеться пізніше;
@@ -498,7 +538,7 @@ var Api = (function () {
     if (!target()) return Promise.resolve(err('NOT_CONFIGURED'));
     var p = clone(params || {});
     if (!p.id) p.id = newId();
-    stampIdentity(p);
+    stampIdentity(p, o.as);
     var autoTs = !p.ts;
     if (autoTs) p.ts = now().toISOString();
     if (action === 'checklist' && p.then_event && typeof p.then_event === 'object' && !p.then_event.id) p.then_event.id = p.id + '-e';
@@ -521,20 +561,24 @@ var Api = (function () {
     });
   }
   /* підтвердження особи автора — на мить запису в чергу, а не надсилання: токен поточного сеансу цієї людини
-     (оператор планшета або керівник з особистим входом) чи позначка «офлайн» (вхід без зв'язку, PIN не перевірено).
-     Запис, зроблений без зв'язку, надійде з тим самим підтвердженням, з яким його зробили.
-     Та сама людина і оператор, і керівник у цій вкладці — береться токен входу керівника (він завжди з PIN) */
-  function stampIdentity(p) {
+     чи позначка «офлайн» (вхід без зв'язку, PIN не перевірено). Запис, зроблений без зв'язку, надійде з тим самим
+     підтвердженням, з яким його зробили.
+     Запис з екранів лінії підтверджує сеанс оператора планшета — такий, який він є (сеанс без перевіреного PIN не
+     «позичає» підтвердження в сеансу керівника, що лишився у вкладці). Сеанс керівника (особистий вхід) підтверджує
+     записи з «Керівництва» (by === 'manager') і записи, коли оператора цієї людини на планшеті немає */
+  function stampIdentity(p, by) {
     if (p.op_token || p.auth_hint) return;
     var sid = String(p.staff_id === null || p.staff_id === undefined ? '' : p.staff_id);
     if (!sid) return;
-    var a = adminSession();
-    if (a && a.kind === 'staff' && a.staff_id === sid && a.token) { p.op_token = a.token; return; }
-    var op = cfg.operator;
+    var op = cfg.operator, a = adminSession();
+    var mine = !!a && a.kind === 'staff' && a.staff_id === sid && !!a.token;
+    if (by === 'manager' && mine) { p.op_token = a.token; return; }
     if (op && String(op.staff_id || '') === sid) {
       if (op.level === 'offline') p.auth_hint = 'offline';
       else if (op.token) p.op_token = op.token;
+      return;
     }
+    if (mine) p.op_token = a.token;
   }
   /* як сервер підтвердив особу в записі (відповідь дії: event | check | work | reading з полем auth) */
   function ackAuth(d) {
@@ -626,7 +670,7 @@ var Api = (function () {
             if (applyAck(op, x.data)) bootTouched = true;
           } else if (k === 'reject') {
             drop[op.op_id] = 1;
-            rejected.push(assign(clone(op), { error: x.error, message: x.message, rejected_at: Date.now() }));
+            rejected.push(assign(shelved(op), { error: x.error, message: x.message, rejected_at: Date.now() }));
           } else if (k === 'pause') {
             stop = true;
             updates[op.op_id] = { error: x.error, message: x.message };
@@ -718,6 +762,20 @@ var Api = (function () {
       return batch.map(function (op) { return { op_id: op.op_id, kind: kind, error: r.error, message: r.message }; });
     });
   }
+  /* запис для списку відхилених — без токена входу: інакше токен лежав би на пристрої, доки запис не видалять (до 200
+     записів, без строку), хоча потрібен лише на час надсилання. Запис, надісланий повторно, підтвердить чинний сеанс
+     тієї самої людини (stampIdentity); немає такого — сервер позначить його «не підтверджено» */
+  function shelved(op) {
+    var o = clone(op);
+    if (o && o.params && typeof o.params === 'object') delete o.params.op_token;
+    return o;
+  }
+  /* списки відхилених, збережені попередньою версією застосунку, — теж без токенів */
+  (function () {
+    var list = lsGet(K.rejected, null);
+    if (!Array.isArray(list) || !list.some(function (r) { return r && r.params && r.params.op_token; })) return;
+    lsSet(K.rejected, list.map(shelved));
+  })();
   function queue() { return targetQueue().map(clone); }
   function pendingFor(lineId) { return targetQueue().filter(function (op) { return !lineId || op.line_id === lineId; }).map(clone); }
   function rejected() { return loadRejected().map(clone); }
@@ -725,7 +783,9 @@ var Api = (function () {
     var list = loadRejected(), moved = [];
     list = list.filter(function (r) {
       if (opId !== 'all' && r.op_id !== opId) return true;
-      moved.push({ op_id: r.op_id, action: r.action, params: r.params, target: r.target || target(), queued_at: Date.now(), tries: 0, last_error: null, line_id: r.line_id || '' });
+      var p = shelved(r).params || {};
+      stampIdentity(p);
+      moved.push({ op_id: r.op_id, action: r.action, params: p, target: r.target || target(), queued_at: Date.now(), tries: 0, last_error: null, line_id: r.line_id || '' });
       return false;
     });
     // спершу в чергу (щоб запис не загубився, якщо місця не вистачить), потім — зі списку відхилених
@@ -916,7 +976,7 @@ var Api = (function () {
     // інша вкладка змінила чергу / налаштування
     window.addEventListener('storage', function (e) {
       if (e.key === K.queue || e.key === K.rejected) emit('queue', netInfo());
-      if (e.key === K.cfg) { cfg = assign({}, DEF_CFG, lsGet(K.cfg, {})); emit('config', config()); }
+      if (e.key === K.cfg) { cfg = assign({}, DEF_CFG, lsGet(K.cfg, {})); emit('config', config(), { remote: true }); }
     });
     // страховка: таймери у фонових вкладках пригальмовують
     setInterval(function () { if (!flushing && !paused && Date.now() >= nextAt && targetQueue().length) flush(); }, 15000);
@@ -933,7 +993,7 @@ var Api = (function () {
     lineStatus: lineStatus, dueFor: dueFor,
     net: netInfo, now: now, skew: function () { return cfg.mode === 'remote' ? skew : 0; }, newId: newId,
     staffLogin: staffLogin, managerLogin: managerLogin,
-    adminLogin: adminLogin, adminLogout: adminLogout, isAdmin: isAdmin, adminInfo: adminInfo,
+    adminLogin: adminLogin, adminLogout: adminLogout, isAdmin: isAdmin, adminInfo: adminInfo, adminTouch: adminTouch,
     testConnection: testConnection, isDevUrl: isDevUrl,
     isRead: function (a) { return !!ACT[a] && !ACT[a].write; },
     QUEUEABLE: QUEUEABLE

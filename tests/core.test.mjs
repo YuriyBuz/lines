@@ -4987,8 +4987,15 @@ describe('v1.2: демо-сервер (local-store.js)', () => {
     assert.equal(await tryPin('1111'), 'pin', 'вдалий вхід обнуляє лічильник');
     for (const pin of ['0001', '0002', '0003', '0004', '0005']) assert.equal(await tryPin(pin), 'BAD_PIN', pin);
     assert.equal(await tryPin('0006'), 'RATE_LIMIT');
+    // відповідь під час паузи — як у Server.gs: до коли (until) і що це пауза пристрою (locked: false). Планшет за нею
+    // пропонує працювати без підтвердження особи — роботу лінії пауза не зупиняє
     const blocked = await D.call('login', { staff_id: 'S1', pin: '1111' });
-    assert.deepEqual([blocked.ok, blocked.error, blocked.message], [false, 'RATE_LIMIT', LinesCore.ERR_MSG.RATE_LIMIT]);
+    assert.deepEqual([blocked.ok, blocked.error, blocked.locked], [false, 'RATE_LIMIT', false]);
+    assert.match(blocked.message, /^Забагато невірних PIN — на цьому пристрої PIN цієї людини не перевіряється до \d\d:\d\d$/);
+    const left = Date.parse(blocked.until) - Date.now();
+    assert.ok(left > 9 * 60000 && left <= 10 * 60000, 'пауза — до кінця 10-хвилинного вікна: ' + blocked.until);
+    assert.equal((await D.call('login', { staff_id: 'S1', pin: '1111', scope: 'admin' })).error, 'RATE_LIMIT', 'вхід у «Керівництво» — теж');
+    assert.equal((await D.call('login', { staff_id: 'S1' })).error, 'PIN_REQUIRED', 'запит без PIN підбором не є — його пауза не стосується');
     assert.equal(await tryPin('1234', 'S7'), 'pin', 'обмеження — на людину');
     assert.equal(await tryPin(undefined, 'S2'), 'none');
     assert.equal((await D.call('login', { staff_id: 'NOPE', pin: '1' })).error, 'NOT_FOUND');

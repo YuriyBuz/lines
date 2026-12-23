@@ -243,11 +243,21 @@ var LocalBackend = (function () {
     return !!op && op.action === 'settings_save' && !!op.values && typeof op.values === 'object' &&
       String(op.values.staff_source === null || op.values.staff_source === undefined ? '' : op.values.staff_source).trim() !== '';
   }
-  /* вхід працівника: після PIN_FAILS різних невірних PIN — пауза до кінця вікна (той самий PIN повторно не рахується) */
+  /* вхід працівника: після PIN_FAILS різних невірних PIN — пауза до кінця вікна (той самий PIN повторно не рахується).
+     Відповідь під час паузи — як у Server.gs: RATE_LIMIT з until (до коли) і locked: false (коротка пауза планшета).
+     Запит без PIN підбором бути не може — не обмежується */
   function loginLimited(r, ctx) {
+    if (r.pin === undefined || r.pin === null || String(r.pin) === '') return app.handle(r, ctx);
     var key = '#' + String(r.staff_id === null || r.staff_id === undefined ? '' : r.staff_id), f = fails[key], now = Date.now();
     if (!f || now - f.t >= PIN_WINDOW) f = fails[key] = { n: 0, t: now, last: '' };
-    if (f.n >= PIN_FAILS) return errOut('RATE_LIMIT');
+    if (f.n >= PIN_FAILS) {
+      var end = new Date(f.t + PIN_WINDOW), at = '';
+      try { at = app.timeKit().fmtHM(end); } catch (e) { at = ''; }
+      var out = errOut('RATE_LIMIT', 'Забагато невірних PIN — на цьому пристрої PIN цієї людини не перевіряється' + (at ? ' до ' + at : ''));
+      out.locked = false;
+      out.until = end.toISOString();
+      return out;
+    }
     var res = app.handle(r, ctx);
     if (res && res.ok) delete fails[key];
     else if (res && res.error === 'BAD_PIN') {
