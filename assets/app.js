@@ -287,6 +287,7 @@ var App = (function () {
   function onBoot(data, meta) {
     bootError = null;
     setState(data);
+    if (adminRedraw) adminRedraw();
     if (!meta || meta.source === 'server') checkSession();
     updateChrome();
     emit('boot', data, meta);
@@ -693,19 +694,26 @@ var App = (function () {
     });
     return adminAsk;
   }
+  /* список у відкритому вікні «Вхід для керівництва» перемальовується, коли надходять свіжі дані персоналу
+     (напр. роль керівника щойно відібрали чи надали в довіднику) */
+  var adminRedraw = null;
   function adminDialog(o) {
-    var local = mode() === 'local', cur = operator();
-    var people = state ? (state.staff || []).filter(function (s) { return s.active !== false && s.can_admin === true; }) : [];
-    // чинний оператор планшета — першим у списку (PIN у нього все одно спитають)
-    if (cur) people = people.filter(function (s) { return s.id === cur.staff_id; }).concat(people.filter(function (s) { return s.id !== cur.staff_id; }));
-    var demo = local && idx.staff.S7 && idx.staff.S7.can_admin === true && idx.staff.S7.has_pin ? idx.staff.S7 : null;
-    var body = '<div class="adm-pick">' + (o.text ? '<p class="adm-text">' + esc(o.text) + '</p>' : '') +
-      (people.length ? '<p class="adm-lead">Виберіть себе і введіть свій PIN.</p><div class="op-grid">' + people.map(function (s) {
+    var local = mode() === 'local';
+    function listHtml() {
+      var cur = operator();
+      var people = state ? (state.staff || []).filter(function (s) { return s.active !== false && s.can_admin === true; }) : [];
+      // чинний оператор планшета — першим у списку (PIN у нього все одно спитають)
+      if (cur) people = people.filter(function (s) { return s.id === cur.staff_id; }).concat(people.filter(function (s) { return s.id !== cur.staff_id; }));
+      return people.length ? '<p class="adm-lead">Виберіть себе і введіть свій PIN.</p><div class="op-grid">' + people.map(function (s) {
         return personBtn(s, { on: !!cur && cur.staff_id === s.id, lock: !!s.has_pin, off: !s.has_pin,
           sub: s.has_pin ? (s.position || UI.label('role', s.role)) : 'PIN не задано — особистий вхід неможливий' });
       }).join('') + '</div>'
         : '<div class="box info">' + icon('info') + (state ? 'У списку персоналу немає людей із доступом до «Керівництва». Доступ дає роль у довіднику персоналу (або роль «Керівник», коли людей ведуть вручну).'
-          : 'Список персоналу ще не завантажено — особистий вхід зараз недоступний.') + '</div>') +
+          : 'Список персоналу ще не завантажено — особистий вхід зараз недоступний.') + '</div>';
+    }
+    var demo = local && idx.staff.S7 && idx.staff.S7.can_admin === true && idx.staff.S7.has_pin ? idx.staff.S7 : null;
+    var body = '<div class="adm-pick">' + (o.text ? '<p class="adm-text">' + esc(o.text) + '</p>' : '') +
+      '<div data-adm-list>' + listHtml() + '</div>' +
       (demo ? '<p class="adm-demo">Демо: ' + esc(demo.name) + ' — PIN <b class="mono">' + esc(DEMO_PINS.S7) + '</b></p>' : '') +
       '<div class="adm-alt"><button type="button" class="adm-emergency" data-adm="emergency">' + icon('shield', 20) + '<span>Аварійний вхід (PIN власника)</span></button>' +
       '<p class="adm-note">' + (local ? 'Демо: аварійний PIN — <b class="mono">' + esc(LocalBackend.ADMIN_PIN) + '</b>. ' : '') +
@@ -727,7 +735,9 @@ var App = (function () {
       ask(managerPin(s));
     });
     UI.delegate(m.body, 'click', '[data-adm="emergency"]', function () { if (!busy) ask(emergencyPin()); });
-    return m.result.then(function (v) { return v === true; });
+    var redraw = function () { var box = m.body.querySelector('[data-adm-list]'); if (box) box.innerHTML = listHtml(); };
+    adminRedraw = redraw;
+    return m.result.then(function (v) { if (adminRedraw === redraw) adminRedraw = null; return v === true; });
   }
   /* особистий вхід керівника: PIN → Api.managerLogin (сеанс керівника створює Api, лише коли сервер відповів admin:true) */
   function managerPin(s) {
@@ -1397,6 +1407,8 @@ var App = (function () {
       if (!e || !e.required) return;
       if (current && current.m && /^\/m(\/|$)/.test(current.m.r.src)) {
         UI.toast('Вхід керівника більше не діє — увійдіть ще раз', { tone: 'warn' });
+        // права могли щойно змінитися (роль у довіднику, режим персоналу) — список у вікні входу має бути свіжим
+        refresh({ noFlush: true });
         requireAdmin().then(function (ok) { if (ok) render('refresh'); else go('#/', { replace: true }); });
       }
     });

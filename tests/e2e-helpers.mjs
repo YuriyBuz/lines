@@ -138,6 +138,10 @@ export async function pinError(page, pin) {
   }, null, { timeout: 20000 });
   return (await page.textContent('.modal-keypad .modal-err')).trim();
 }
+/* чи є елемент на сторінці → true | false. У перевірки передаємо саме це, а НЕ результат page.$(): якщо порівняння
+   не збігається, node:assert і звіт тестів намагаються «роздрукувати» обʼєкт Playwright (сторінка, браузер,
+   зʼєднання …) — процес тестів зʼїдає всю памʼять і гине замість зрозумілого повідомлення */
+export const exists = async (page, sel) => (await page.$(sel)) !== null;
 /* у відкритому вікні «Хто працює…» вибрати людину; pin — якщо має з’явитися клавіатура PIN */
 export async function pickOperator(page, staffId, pin) {
   await page.waitForSelector('.modal-operator');

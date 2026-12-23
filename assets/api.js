@@ -345,7 +345,17 @@ var Api = (function () {
       }
     }
     var t0 = Date.now();
-    return send(req, o).then(function (r) { return after(action, r, t0); });
+    return send(req, o).then(function (r) {
+      r = after(action, r, t0);
+      /* Дані просили з правами керівника (bootstrap для «Керівництва»), а сервер відповів без них: вхід перестав
+         діяти (роль відібрано, людину вимкнено, змінено режим персоналу). bootstrap у такому разі не помилка —
+         сервер просто віддає дані для планшета; для застосунку це те саме, що ADMIN_REQUIRED */
+      if (o.admin && !info.admin && r.ok && r.admin === false) {
+        if (ssGet(K.admin)) { ssSet(K.admin, null); emit('admin', { required: true }); }
+        return err('ADMIN_REQUIRED');
+      }
+      return r;
+    });
   }
   function after(action, r, t0) {
     var t1 = Date.now();

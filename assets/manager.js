@@ -155,6 +155,11 @@
     });
   }
   /* дані змінилися: скинути кеш і оновити стан застосунку */
+  /* вхід керівника змінився (увійшов інший, вийшов, сервер перестав приймати вхід) — кеш даних «Керівництва»
+     зібрано під попередніми правами й до попереднього стану персоналу: наступний екран бере свіже із сервера */
+  Api.on('admin', function () {
+    cache.gen++; cache.admin = null; cache.adminAt = 0; cache.dash = {}; cache.planAt = 0; cache.rep = null; cache.works = null;
+  });
   function touched() {
     cache.gen++; cache.adminAt = 0; cache.dash = {}; cache.planAt = 0; cache.rep = null; cache.works = null;
     return App.refresh();
