@@ -1209,7 +1209,7 @@ var App = (function () {
     function draw() {
       var b = d.step === 1 ? step1() : d.step === 2 ? (d.mode === 'local' ? step2local() : step2remote()) : step3();
       host.innerHTML = '<div class="wiz">' + stepsHtml() + '<section class="wiz-card">' + b + '</section></div>';
-      var f = host.querySelector('.wiz-card input');
+      var f = host.querySelector('.wiz-card input:not([readonly])');   // обмежений майстер: адреса лише для читання — курсор одразу в полі токена
       if (f && d.step !== 1 && !d.busy) setTimeout(function () { try { f.focus({ preventScroll: true }); } catch (e) { /* пропуск */ } }, 0);
     }
     function readInputs() {

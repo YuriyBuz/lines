@@ -1992,6 +1992,8 @@ if (skip) {
       assert.deepEqual(await page.$eval('input[name=endpoint]', (e) => [e.readOnly, e.value]), [true, srv.endpoint]);
       assert.equal(await page.$eval('input[name=token]', (e) => e.value), '');
       assert.match(await page.textContent('[data-w-lim]'), /Без входу керівника тут можна ввести лише новий токен для цього самого сервера/);
+      // курсор — одразу в полі токена (єдине, що тут можна ввести), а не в адресі лише для читання
+      await page.waitForFunction(() => !!document.activeElement && document.activeElement.name === 'token');
       // підміна адреси повз інтерфейс (зняли readonly, вписали чужий сервер) не діє: перевіряється і зберігається чинна адреса
       await page.$eval('input[name=endpoint]', (e) => { e.readOnly = false; e.removeAttribute('readonly'); e.value = 'http://127.0.0.1:9/exec'; });
       await page.fill('input[name=token]', NEW);
