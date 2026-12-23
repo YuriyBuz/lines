@@ -2,7 +2,8 @@
    FOODLINE · Лінії — розділ керівництва (manager.js)
    Маршрути: #/m → #/m/overview; #/m/<розділ>; #/m/equipment/<лінія>.
    Розділи: огляд, ТО і ППР, журнал, чек-листи, обладнання, персонал,
-   налаштування. Доступ — лише після App.requireAdmin() (PIN керівника).
+   налаштування. Доступ — лише після App.requireAdmin(): особистий вхід керівника
+   (людина зі списку персоналу, свій PIN) або аварійний PIN власника.
    Дії керівника — Api.call (потрібен зв'язок); запис роботи — Api.write.
    Контракт глобалів App / Api / UI — docs/client-api.md. Стилі — manager.css.
    ===================================================================== */
@@ -62,6 +63,31 @@
     return [{ value: '', label: all || 'Усі агрегати' }].concat(us.map(function (u) { return { value: u.id, label: u.name }; }));
   }
 
+  /* люди: і вимкнені — з повного списку керівника */
+  function staffAny(id) { return id ? (App.staff(id) || findIn(adminRows('staff'), id)) : null; }
+  function staffNameAny(id) { var s = staffAny(id); return s ? s.name : ''; }
+  /* хто записує в розділі керівництва: керівник з особистим входом (його токен підтверджує запис);
+     з аварійним PIN власника — ніхто зі списку: сервер позначить запис «немає в списку персоналу» */
+  function managerId() { var a = Api.adminInfo(); return a && a.kind === 'staff' ? a.staff_id : ''; }
+  function managerName() { var a = Api.adminInfo(); return a && a.kind === 'staff' ? a.name : ''; }
+  /* позначка підтвердження особи в записі — та сама, що на планшеті (Operator.authBadge) */
+  function authBadge(auth, o) {
+    if (!auth) return '';
+    var op = window.Operator;
+    return op && typeof op.authBadge === 'function' ? op.authBadge(auth, o) : '<span class="badge b-muted" data-auth="' + esc(auth) + '">' + esc(lbl('auth', auth)) + '</span>';
+  }
+  /* люди для поля «Виконавець» — лише зі списку персоналу */
+  function staffOptions(keepId) {
+    var op = window.Operator;
+    if (op && typeof op.staffOptions === 'function') return op.staffOptions(keepId);
+    return ((App.state && App.state.staff) || []).filter(function (x) { return x.active !== false && x.can_use !== false; }).map(function (x) { return { value: x.id, label: x.name }; });
+  }
+  function voidBox(r) {
+    if (!r.void) return '';
+    return '<div class="box err m-voidbox">' + icon('alert') + '<span><b>Анульовано.</b> ' + esc(r.void_note || '') +
+      (r.void_by ? ' <span class="m-void-by">Хто анулював: ' + esc(r.void_by) + '.</span>' : '') + '</span></div>';
+  }
+
   /* текст помилки дії для людей */
   function errText(r, read) {
     if (!r) return 'Невідома помилка';
@@ -69,7 +95,7 @@
       return read ? 'Немає зв’язку з сервером — дані не завантажено. Перевірте мережу й спробуйте ще раз.' :
         'Немає зв’язку з сервером — зміни не збережено. Дії керівника виконуються лише онлайн: перевірте мережу й спробуйте ще раз.';
     }
-    if (r.error === 'ADMIN_REQUIRED') return 'Потрібно знову ввести PIN керівника.';
+    if (r.error === 'ADMIN_REQUIRED') return 'Вхід керівника більше не діє — увійдіть ще раз.';
     if (r.error === 'LOCKED') return 'Сервер зайнятий іншим записом — спробуйте ще раз за кілька секунд.';
     if (r.error === 'RATE_LIMIT') return 'Забагато невдалих спроб входу. Зачекайте кілька хвилин.';
     return r.message || r.error || 'Помилка';
@@ -377,9 +403,10 @@
       var c = r.check;
       md.setTitle('Чек-лист: ' + lbl('occasion', c.occasion) + ' · ' + lineName(c.line_id));
       var dur = c.started && c.ts ? Date.parse(c.ts) - Date.parse(c.started) : null;
-      md.body.innerHTML = (c.void ? '<div class="box err m-voidbox">' + icon('alert') + '<span><b>Анульовано.</b> ' + esc(c.void_note || '') + '</span></div>' : '') +
+      md.body.innerHTML = voidBox(c) +
         '<div class="m-chk-head">' + resultBadge(c.result) +
         '<span>' + esc(fmt.datetime(c.ts)) + '</span>' + (c.operator ? '<span>' + icon('user', 16) + esc(c.operator) + '</span>' : '') +
+        (c.auth ? '<span class="m-chk-auth">' + authBadge(c.auth, { full: true }) + '</span>' : '') +
         (c.product ? '<span>' + icon('box', 16) + esc(c.product) + '</span>' : '') + '</div>' +
         '<div class="m-chk-nums">' +
         [['Пунктів', c.total], ['Зауважень', c.failed, 1], ['Поза нормою', c.out_of_range, 1], ['Не заповнено', c.missing, 1]].concat(+c.na > 0 ? [['Н/З', c.na]] : []).map(function (x) {
@@ -413,6 +440,7 @@
       add('Причина', t(r.reason));
       add('Продукт / формат', t(r.product));
       add('Оператор', t(r.operator));
+      add('Підтвердження особи', authBadge(r.auth, { full: true }));
       add('Примітка', t(r.note));
       if (r.flag) add('Позначка', UI.badge(lbl('flag', r.flag), r.flag === 'forced' ? 'soon' : 'bad'));
       add('Мотогодини лінії', r.cum_h !== null && r.cum_h !== undefined ? esc(nf(r.cum_h, 1)) : '');
@@ -433,6 +461,9 @@
       add('Параметри налаштування', t(r.params));
       add('Продукт / формат', t(r.product));
       add('Виконавець', t(r.performer));
+      // підтвердження особи стосується того, хто записав роботу (staff_id), а не виконавця
+      add('Записав', r.staff_id && r.staff_id !== r.performer_id ? t(staffNameAny(r.staff_id)) : '');
+      add('Підтвердження особи', authBadge(r.auth, { full: true }));
       add('Тривалість', r.duration_min ? esc(nf(r.duration_min, 0)) + ' хв' : '');
       add('Простій', r.downtime_min ? esc(nf(r.downtime_min, 0)) + ' хв' : '');
       add('Мотогодини лінії', r.hours_at !== null && r.hours_at !== undefined ? esc(nf(r.hours_at, 1)) : '');
@@ -447,6 +478,7 @@
       add('Значення', esc(nf(r.value)) + (m && m.unit_label ? ' ' + esc(m.unit_label) : ''));
       add('Тип обліку', t(lbl('meter_mode', r.mode)));
       add('Оператор', t(r.operator));
+      add('Підтвердження особи', authBadge(r.auth, { full: true }));
       add('Примітка', t(r.note));
     }
     add('Пристрій', t(r.device));
@@ -456,7 +488,7 @@
   }
   function openRecord(kind, r, onDone) {
     if (kind === 'checks') return openCheck(r.id, r.ts, onDone);
-    var body = (r.void ? '<div class="box err m-voidbox">' + icon('alert') + '<span><b>Анульовано.</b> ' + esc(r.void_note || '') + '</span></div>' : '') + UI.kv(recPairs(kind, r));
+    var body = voidBox(r) + UI.kv(recPairs(kind, r));
     var md = UI.modal({
       title: recTitle(kind, r), size: 'md', className: 'm-modal', body: body,
       actions: [r.void ? null : { label: 'Анулювати', icon: 'trash', tone: 'ghost', className: 'm-danger-t m-foot-left', onClick: function (mm) { voidFlow(kind, r, mm, onDone); return false; } },
@@ -470,11 +502,13 @@
     var rule = ruleAny(d.rule_id);
     var o = { line_id: d.line_id, rule_id: d.rule_id, unit_id: d.unit_id || (rule && rule.unit_id) || '', work_type: d.work_type || (rule && rule.work_type) || 'to',
       title: d.title || (rule && rule.title) || '' };
-    // форма роботи з екрана оператора (якщо є) — та сама, що на планшеті; виконавця вказують у формі
+    // форма роботи з екрана оператора (якщо є) — та сама, що на планшеті; виконавця обирають у формі зі списку
+    // персоналу, а записує роботу керівник (recorder_id): особистий вхід — на його імʼя, аварійний PIN — без імені
     var op = window.Operator;
     if (op && typeof op.openWorkForm === 'function' && App.line(o.line_id) && App.rule(o.rule_id)) {
       try {
-        var res = op.openWorkForm({ line_id: o.line_id, mode: 'rule', rule_id: o.rule_id, heading: 'Позначити виконаним', requireOperator: false, operator: App.operator() || null });
+        var res = op.openWorkForm({ line_id: o.line_id, mode: 'rule', rule_id: o.rule_id, heading: 'Позначити виконаним', requireOperator: false, operator: App.operator() || null,
+          recorder_id: managerId() });
         Promise.resolve(res).then(function (v) {
           if (!v) return;
           UI.toast('Роботу «' + o.title + '» позначено виконаною', { tone: 'ok' });
@@ -488,12 +522,11 @@
   /* компактна форма керівника (якщо екран оператора не надав власної) */
   function workForm(o, onDone) {
     var rule = ruleAny(o.rule_id), meter = rule && rule.meter_id ? meterAny(rule.meter_id) : null;
-    var names = App.staffFor(o.line_id).map(function (s) { return s.name; });
     var now = App.now();
     var body = '<div class="m-form-ctx">' + icon('wrench', 20) + '<span><b>' + esc(o.title || 'Робота') + '</b><br>' + esc(lineName(o.line_id)) + (o.unit_id ? ' · ' + esc(unitName(o.unit_id)) : '') + '</span></div>' +
       '<div class="form-grid">' +
       UI.field.datetime({ name: 'ts', label: 'Коли виконано', value: now, required: true }) +
-      UI.field.text({ name: 'performer', label: 'Виконавець', required: true, datalist: names, placeholder: 'Прізвище та ім’я', maxLength: 120 }) +
+      UI.field.select({ name: 'performer_id', label: 'Виконавець', required: true, value: '', options: staffOptions(''), placeholder: 'Оберіть зі списку персоналу' }) +
       UI.field.select({ name: 'work_type', label: 'Вид роботи', value: o.work_type, options: UI.options('work_type') }) +
       UI.field.text({ name: 'title', label: 'Що зроблено', value: o.title, required: true, maxLength: 300 }) +
       UI.field.textarea({ name: 'description', label: 'Опис, зауваження', className: 'span-2', rows: 3, maxLength: 4000 }) +
@@ -512,16 +545,16 @@
         if (isNaN(ts)) errs.ts = 'Вкажіть дату й час';
         else if (ts > n + 120000) errs.ts = 'Час не може бути в майбутньому';
         else if (ts < n - 366 * DAY) errs.ts = 'Не давніше ніж рік тому';
-        if (!v.performer) errs.performer = 'Хто виконував роботу?';
+        if (!v.performer_id) errs.performer_id = 'Оберіть, хто виконував роботу';
         if (!v.title) errs.title = 'Опишіть коротко, що зроблено';
         numErrs(mm.body, v, errs, { duration_min: { min: 0 }, downtime_min: { min: 0 }, meter_value: { min: 0 } });
         if (meter && !v.meter_reset && meter.mode !== 'inc' && typeof v.meter_value === 'number' && typeof meter.value === 'number' && v.meter_value < meter.value) {
           errs.meter_value = 'Менше за попередній (' + nf(meter.value) + '). Перевірте число або позначте «Лічильник скинуто / замінено»';
         }
         if (UI.setErrors(mm.body, errs)) return false;
-        var st = App.staffFor(o.line_id).filter(function (s) { return s.name === v.performer; })[0];
+        // performer_id — виконавець зі списку; staff_id — хто записав (керівник з особистим входом)
         var p = { line_id: o.line_id, unit_id: o.unit_id || '', rule_id: o.rule_id || '', work_type: v.work_type, title: v.title, description: v.description,
-          parts: v.parts, performer: v.performer, staff_id: st ? st.id : '', ts: new Date(ts).toISOString(), status: 'done',
+          parts: v.parts, performer: staffNameAny(v.performer_id), performer_id: v.performer_id, staff_id: managerId(), ts: new Date(ts).toISOString(), status: 'done',
           duration_min: v.duration_min, downtime_min: v.downtime_min };
         if (v.duration_min > 0) p.started = new Date(ts - v.duration_min * 60000).toISOString();
         if (meter && v.meter_value !== null && v.meter_value !== undefined) { p.meter_value = v.meter_value; if (v.meter_reset) p.meter_reset = true; }
@@ -696,6 +729,20 @@
     if (m < 60) return m + ' хв';
     return Math.floor(m / 60) + ' год' + (m % 60 ? ' ' + (m % 60) + ' хв' : '');
   }
+  /* записи без підтвердження особи (офлайн / без входу / людини немає в списку) за останні 7 днів — зі звіту dashboard:
+     auth_weak — найновіші 30 таких записів за період; якщо список обрізано в межах цих 7 днів — «30+» */
+  var WEAK_AUTH = ['offline', 'unverified', 'unknown'];
+  var WEAK_HREF = '#/m/journal?period=7&auth=weak&types=events,checks,works';
+  function weakAuth7(d) {
+    if (!d || !Array.isArray(d.auth_weak) || !d.days) return null;
+    var set = {}, by = {}, n = 0, total = 0, list = d.auth_weak;
+    d.days.slice(-7).forEach(function (k) { set[k] = 1; });
+    list.forEach(function (x) { if (set[fmt.dayKey(x.ts)]) { n++; by[x.auth] = (by[x.auth] || 0) + 1; } });
+    Object.keys(d.stats || {}).forEach(function (id) { var a = d.stats[id].auth || {}; WEAK_AUTH.forEach(function (k) { total += a[k] || 0; }); });
+    var cut = total > list.length && list.length > 0 && !!set[fmt.dayKey(list[list.length - 1].ts)];
+    var SHORT = { offline: 'офлайн', unverified: 'не підтверджено', unknown: 'немає в списку' };
+    return { n: n, more: cut, text: WEAK_AUTH.filter(function (k) { return by[k]; }).map(function (k) { return SHORT[k] + ' ' + by[k]; }).join(' · ') };
+  }
   function overviewView(p, host, ctx) {
     if (p.days && OV_DAYS.indexOf(+p.days) >= 0) oState.period = String(+p.days);
     if (isKey(p.from) && isKey(p.to)) { oState.period = 'custom'; oState.from = p.from; oState.to = p.to; }
@@ -736,6 +783,9 @@
       var rn = st.rep && st.rep.ok ? st.rep.count : null;
       h += kpi({ label: 'Ремонти · 7 дн.', icon: 'wrench', value: rn === null ? '…' : String(rn), sub: rn === null ? '' : rn ? 'переходів у стан «Ремонт»' : 'аварійних зупинок не було',
         tone: rn ? 'warn' : rn === 0 ? 'ok' : 'neutral', href: '#/m/journal?types=events&q=' + encodeURIComponent('ремонт') });
+      var wk = weakAuth7(d);
+      h += kpi({ label: 'Записи без підтвердження особи · 7 дн.', icon: 'shield', value: wk ? wk.n + (wk.more ? '+' : '') : '…',
+        sub: !wk ? '' : wk.n ? esc(wk.text) : 'усі записи — з підтвердженим входом', tone: !wk ? 'neutral' : wk.n ? 'warn' : 'ok', href: WEAK_HREF });
       return '<div class="m-kpis">' + h + '</div>';
     }
     function statusTable() {
@@ -1310,7 +1360,7 @@
     { value: 'works', label: 'Роботи', icon: 'wrench' }, { value: 'readings', label: 'Лічильники', icon: 'gauge' }
   ];
   var KIND = { events: { label: 'Стан', icon: 'activity' }, checks: { label: 'Чек-лист', icon: 'checklist' }, works: { label: 'Робота', icon: 'wrench' }, readings: { label: 'Показник', icon: 'gauge' } };
-  function jDefaults() { return { period: '7', from: '', to: '', line: '', unit: '', types: JTYPES.map(function (t) { return t.value; }), work_type: '', q: '', hideVoid: false }; }
+  function jDefaults() { return { period: '7', from: '', to: '', line: '', unit: '', types: JTYPES.map(function (t) { return t.value; }), work_type: '', q: '', auth: '', hideVoid: false }; }
   var jState = jDefaults();
   function jRange() {
     var tk = todayKey();
@@ -1348,7 +1398,7 @@
     }
   }
   function journalView(p, host, ctx) {
-    var keys = ['line', 'unit', 'from', 'to', 'types', 'q', 'work_type', 'period'];
+    var keys = ['line', 'unit', 'from', 'to', 'types', 'q', 'work_type', 'period', 'auth'];
     if (keys.some(function (k) { return has(p, k); })) {
       jState = jDefaults();
       if (p.line && App.line(p.line)) jState.line = p.line;
@@ -1358,6 +1408,7 @@
       if (p.types) { var ts = p.types.split(',').filter(function (t) { return KIND[t]; }); if (ts.length) jState.types = ts; }
       if (p.q) jState.q = p.q;
       if (p.work_type && LBL.work_type[p.work_type]) { jState.work_type = p.work_type; jState.types = ['works']; }
+      if (p.auth === 'weak') jState.auth = 'weak';
     }
     var sh = shell(host, 'journal', { title: 'Журнал', actions: actBtn('csv', 'CSV', 'download', { title: 'Завантажити показані записи для Excel' }) + actBtn('refresh', 'Оновити', 'refresh') });
     sh.body.innerHTML = '<div class="m-filters m-jf no-print"></div><div class="m-jres" aria-live="polite"></div>';
@@ -1372,16 +1423,18 @@
         '<div class="m-frow"><label class="m-fl"><span>Лінія</span>' + selectHtml('f_line', jState.line, lineOptions()) + '</label>' +
         '<label class="m-fl"><span>Агрегат</span>' + selectHtml('f_unit', jState.unit, unitOptions(jState.line), { disabled: !jState.line }) + '</label>' +
         '<label class="m-fl"><span>Вид робіт</span>' + selectHtml('f_wt', jState.work_type, [{ value: '', label: 'Усі види' }].concat(UI.options('work_type'))) + '</label>' +
+        '<label class="m-fl"><span>Підтвердження особи</span>' + selectHtml('f_auth', jState.auth, [{ value: '', label: 'Усі записи' }, { value: 'weak', label: 'Лише слабкі' }]) + '</label>' +
         '<label class="m-fl m-fl-q"><span>Пошук</span><span class="m-q">' + icon('search', 18) + '<input class="inp" type="search" name="f_q" value="' + esc(jState.q) + '" placeholder="Причина, продукт, оператор, деталь…" autocomplete="off"></span></label></div>' +
         '<div class="m-frow">' + UI.chips({ name: 'f_types', multi: true, value: jState.types, size: 'sm', label: 'Типи записів', options: JTYPES }) +
         '<label class="check m-fl-chk"><input type="checkbox" name="f_hidevoid"' + (jState.hideVoid ? ' checked' : '') + '><span>Приховати анульовані</span></label></div>' +
-        (jState.unit ? '<p class="dim small m-fhint">За агрегатом відбираються лише роботи й показники лічильників.</p>' : '');
+        (jState.unit ? '<p class="dim small m-fhint">За агрегатом відбираються лише роботи й показники лічильників.</p>' : '') +
+        (jState.auth ? '<p class="dim small m-fhint" data-auth-hint>Слабкі — записи, де особу автора не підтверджено: зроблені без зв’язку (PIN не перевірено), без чинного входу або від людини, якої немає в списку персоналу.</p>' : '');
     }
     function load() {
       var seq = ++st.seq, rg = jRange();
       rEl.innerHTML = UI.spinner('Завантаження журналу…');
       Api.call('history', { from: rg.from, to: rg.to, line_id: jState.line || undefined, unit_id: jState.unit || undefined, types: jState.types,
-        work_type: jState.work_type || undefined, q: jState.q || undefined, include_void: !jState.hideVoid, limit: 500 }).then(function (r) {
+        work_type: jState.work_type || undefined, q: jState.q || undefined, auth: jState.auth || undefined, include_void: !jState.hideVoid, limit: 500 }).then(function (r) {
         if (!ctx.alive() || seq !== st.seq) return;
         if (!r.ok) { st.err = r; st.r = null; rEl.innerHTML = errBox(r, 'retry'); return; }
         st.err = null; st.r = r; st.show = 150;
@@ -1406,8 +1459,13 @@
         { label: 'Час', cls: 'm-jt', html: function (x) { return '<b class="num">' + esc(fmt.time(x.r.ts)) + '</b><small>' + esc(fmt.dayLabel(fmt.dayKey(x.r.ts))) + '</small>'; } },
         { label: 'Лінія', html: function (x) { return esc(lineName(x.r.line_id)); } },
         { label: 'Тип', cls: 'm-jk', html: function (x) { var k = KIND[x.kind]; return '<span class="m-kind k-' + x.kind + '">' + icon(k.icon, 16) + esc(k.label) + '</span>' + (x.r.void ? ' ' + UI.badge('анульовано', 'bad') : ''); } },
-        { label: 'Запис', cls: 'm-rt-main m-je', html: function (x) { var e = jEntry(x); return '<div class="m-je-m">' + e.main + '</div>' + (e.sub ? '<div class="m-je-s">' + esc(e.sub) + '</div>' : '') + (x.r.void && x.r.void_note ? '<div class="m-je-s c-bad">Анульовано: ' + esc(x.r.void_note) + '</div>' : ''); } },
-        { label: 'Хто', html: function (x) { return esc(jEntry(x).who || ''); } }
+        { label: 'Запис', cls: 'm-rt-main m-je', html: function (x) { var e = jEntry(x); return '<div class="m-je-m">' + e.main + '</div>' + (e.sub ? '<div class="m-je-s">' + esc(e.sub) + '</div>' : '') + (x.r.void && x.r.void_note ? '<div class="m-je-s c-bad">Анульовано: ' + esc(x.r.void_note) + (x.r.void_by ? ' · ' + esc(x.r.void_by) : '') + '</div>' : ''); } },
+        { label: 'Хто', html: function (x) { return esc(jEntry(x).who || ''); } },
+        // для роботи підтвердження стосується того, хто її записав, — якщо це не виконавець, імʼя поруч
+        { label: 'Підтвердження особи', short: 'Особа', cls: 'm-ja', html: function (x) {
+          var r = x.r, b = authBadge(r.auth), rec = b && x.kind === 'works' && r.staff_id && r.staff_id !== r.performer_id ? staffNameAny(r.staff_id) : '';
+          return b + (rec ? '<small class="dim">записав: ' + esc(rec) + '</small>' : '');
+        } }
       ], shown, { cls: 'm-jtbl', empty: 'За вибраними умовами записів немає', attrs: function (x, i) { return { 'data-open': String(i), class: 'clickable' + (x.r.void ? ' is-void' : ''), tabindex: '0' }; } });
       if (rows.length > shown.length) h += '<div class="btn-row m-more"><button type="button" class="btn sm" data-m="more">Показати ще ' + Math.min(150, rows.length - shown.length) + ' з ' + (rows.length - shown.length) + '</button></div>';
       rEl.innerHTML = h;
@@ -1428,9 +1486,12 @@
         } },
         { label: 'Деталі', csv: function (x) { return jEntry(x).sub; } },
         { label: 'Хто', csv: function (x) { return jEntry(x).who || ''; } },
+        { label: 'Підтвердження особи', csv: function (x) { return x.r.auth ? lbl('auth', x.r.auth) : ''; } },
+        { label: 'Записав', csv: function (x) { return x.r.staff_id ? staffNameAny(x.r.staff_id) : ''; } },
         { label: 'Позначка', csv: function (x) { return x.r.flag ? lbl('flag', x.r.flag) : ''; } },
         { label: 'Анульовано', csv: function (x) { return x.r.void ? 'так' : ''; } },
         { label: 'Причина анулювання', csv: function (x) { return x.r.void_note || ''; } },
+        { label: 'Хто анулював', csv: function (x) { return x.r.void_by || ''; } },
         { label: 'Пристрій', csv: function (x) { return x.r.device || ''; } },
         { label: 'ID', csv: function (x) { return x.r.id; } }
       ], st.rows);
@@ -1453,6 +1514,7 @@
       } else if (t.name === 'f_line') { jState.line = t.value; jState.unit = ''; drawFilters(); load(); }
       else if (t.name === 'f_unit') { jState.unit = t.value; drawFilters(); load(); }
       else if (t.name === 'f_wt') { jState.work_type = t.value; if (t.value) jState.types = ['works']; drawFilters(); load(); }
+      else if (t.name === 'f_auth') { jState.auth = t.value === 'weak' ? 'weak' : ''; drawFilters(); load(); }
       else if (t.name === 'f_hidevoid') { jState.hideVoid = t.checked; load(); }
     });
     host.addEventListener('input', function (e) { if (e.target && e.target.name === 'f_q') { jState.q = e.target.value.trim(); qLoad(); } });
@@ -1975,7 +2037,8 @@
         onSubmit: function (s) { var n = UI.num(s); return n === null || n < 0 ? 'Введіть невідʼємне число' : true; }
       }).then(function (s) {
         if (s === null) return;
-        Api.write('reading', { meter_id: m.id, value: UI.num(s), mode: m.mode, operator: 'Керівник', note: 'Внесено в розділі керівництва' }, { wait: 5000 }).then(function (r) {
+        Api.write('reading', { meter_id: m.id, value: UI.num(s), mode: m.mode, operator: managerName() || 'Керівник', staff_id: managerId(),
+          note: 'Внесено в розділі керівництва' }, { wait: 5000 }).then(function (r) {
           if (!r.ok && !memQueued(r)) { if (r.op) Api.discardRejected(r.op.op_id); UI.alert({ title: 'Показник не записано', text: r.message || 'Сервер відхилив запис' }); return; }
           if (memQueued(r)) UI.toast('Показник прийнято, але пам’ять пристрою заповнена — не закривайте застосунок, доки запис не надішлеться', { tone: 'warn', ms: 8000 });
           else UI.toast(r.queued ? 'Показник збережено на пристрої — надішлеться автоматично' : 'Показник записано', { tone: r.queued ? 'info' : 'ok' });
@@ -2128,51 +2191,144 @@
     if (!what) return (lbl('role', role) || 'Ця посада') + ' — листів не отримує (листи — керівникам, механікам, електрикам і контролю якості).';
     return 'Отримуватиме ' + what + (hasLines ? (role === 'manager' ? ' (про події — лише вибраних ліній, звіт — повний)' : ' — лише вибраних ліній') : ' — про всі лінії') + '.';
   }
+  /* доступ людини: робота на планшетах ліній / «Керівництво» (у режимі довідника — за ролями, вручну — за роллю в обліку) */
+  function accessHtml(s) {
+    var a = [];
+    if (s.can_use) a.push('<span class="badge b-info" data-acc="use" title="Може працювати на планшетах ліній">лінії</span>');
+    if (s.can_admin) a.push('<span class="badge b-ok" data-acc="admin" title="Має доступ до «Керівництва» зі своїм PIN">' + icon('shield', 16) + 'керівництво</span>');
+    return a.length ? '<span class="m-acc">' + a.join(' ') + '</span>' : '<span class="dim" data-acc="none">немає</span>';
+  }
+  /* підсумок оновлення персоналу з довідника: відповідь staff_sync (або settings_save.staff_sync) чи {error} */
+  function syncHtml(r) {
+    if (!r) return '';
+    if (r.error) return '<div class="box err m-sync" data-sync="err" role="alert">' + icon('alert') + '<span>' + esc(r.error) + '</span></div>';
+    if (r.done) return '<div class="box ok m-sync" data-sync="ok" role="status">' + icon('check') + '<span>' + esc(r.done) + '</span></div>';
+    var iss = r.issues || [], total = r.issues_total || iss.length;
+    return '<div class="box ' + (total ? 'warn' : 'ok') + ' m-sync" data-sync="ok" role="status">' + icon(total ? 'alert' : 'check') + '<div><b>Список персоналу оновлено з довідника.</b> ' +
+      esc('Активних працівників: ' + (r.active || 0) + ' (додано ' + (r.added || 0) + ', змінено ' + (r.updated || 0) + ', вимкнено ' + (r.deactivated || 0) + '). З PIN: ' + (r.with_pin || 0) +
+        '. Доступ до ліній: ' + (r.can_use || 0) + ', до «Керівництва»: ' + (r.can_admin || 0) + '.') +
+      (total ? '<p class="m-sync-h">Зауваження до довідника (' + total + ') — виправте їх у таблиці довідника:</p><ul class="m-sync-issues">' + iss.slice(0, 12).map(function (x) {
+        return '<li>' + (x.name ? '<b>' + esc(x.name) + '</b>' : '') + (x.emp_id && x.emp_id !== x.name ? ' <span class="mono small">' + esc(x.emp_id) + '</span>' : '') +
+          (x.name || x.emp_id ? ' — ' : '') + esc(x.text || x.problem || '') + '</li>';
+      }).join('') + (total > 12 ? '<li>… та ще ' + (total - 12) + '</li>' : '') + '</ul>' : '') + '</div></div>';
+  }
+  /* останнє оновлення з довідника не вдалося — ядро пише причину в staff_sync_note («Не оновлено …») */
+  function syncFailed(S) { return /^Не оновлено/i.test(String((S && S.staff_sync_note) || '')); }
+  function syncedText(S) { var at = S && S.staff_synced_at ? UI.toDate(S.staff_synced_at) : null; return at ? 'оновлено ' + fmt.dt(at) : 'ще не оновлювався'; }
   function staffView(p, host, ctx) {
-    var sh = shell(host, 'staff', { title: 'Персонал', actions: actBtn('add-staff', 'Додати людину', 'plus', { tone: 'primary' }) });
-    var st = { a: cache.admin, err: null };
+    var sh = shell(host, 'staff', { title: 'Персонал' });
+    var st = { a: cache.admin, err: null, sync: null, busy: false };
+    function sets() { return (st.a && st.a.settings) || (App.state && App.state.settings) || {}; }
+    function isRef() { return !!sets().staff_ref; }
+    function head() { sh.setHead({ title: 'Персонал', actions: isRef() ? '' : actBtn('add-staff', 'Додати людину', 'plus', { tone: 'primary' }) }); }
     function linesText(s) {
       if (!s.line_ids || !s.line_ids.length) return '<span class="dim">усі лінії</span>';
       return esc(s.line_ids.map(lineName).join(', '));
     }
+    function nameCell(s, offText) {
+      return '<b>' + esc(s.name) + '</b>' + (s.active ? '' : ' ' + UI.badge(offText, 'muted')) +
+        (s.short_name && s.short_name !== s.name ? '<small class="dim">' + esc(s.short_name) + '</small>' : '');
+    }
+    function pinCell(s, badPin) {
+      if (badPin && badPin[s.id]) return UI.badge('PIN некоректний', 'bad', { icon: 'alert' }) + '<small class="dim">вхід за PIN не працює</small>';
+      return s.has_pin ? '<span class="m-pin" data-pin="1">' + icon('lock', 16) + 'є</span>' : '<span class="dim" data-pin="0">немає</span>';
+    }
+    /* режим довідника: звідки список, коли оновлено, «Оновити зараз»; причина, якщо останнє оновлення не вдалося */
+    function refBanner() {
+      var S = sets(), note = String(S.staff_sync_note || '');
+      return '<div class="box info m-sref" data-staff-ref>' + icon('link') +
+        '<div class="m-sref-t"><b>Список береться з довідника персоналу</b> <span class="m-sref-when" data-synced="' + esc(S.staff_synced_at || '') + '">· ' + esc(syncedText(S)) + '</span>' +
+        '<p class="small">ПІБ, посаду, ролі, PIN і статус змінюють у довіднику — тут задають лише «Лінії». ' +
+        'Адреса довідника й ролі доступу — в <a href="#/m/settings">налаштуваннях</a>.</p></div>' +
+        '<button type="button" class="btn sm" data-m="staff-sync"' + (st.busy ? ' disabled' : '') + '>' + icon('refresh', 18) + '<span>' + (st.busy ? 'Оновлюємо…' : 'Оновити зараз') + '</span></button></div>' +
+        (syncFailed(S) && !st.sync ? '<div class="box warn m-sync m-sref-note" data-sync="failed" role="status">' + icon('alert') + '<span><b>Останнє оновлення не вдалося.</b> ' + esc(note) +
+          (/[.!?…]$/.test(note.trim()) ? '' : '.') + ' Діє список, отриманий раніше.</span></div>' : '') + syncHtml(st.sync);
+    }
     function draw() {
       if (!ctx.alive()) return;
+      head();
       if (!st.a) { sh.body.innerHTML = st.err ? errBox(st.err, 'retry') : UI.spinner('Завантаження…'); return; }
+      var ref = isRef(), S = sets();
       var all = st.a.staff.slice().sort(bySort), off = all.filter(function (s) { return !s.active; }).length;
-      var list = all.filter(function (s) { return staffOff || s.active; }), badPin = badPinIds(st.a.config_issues);
-      sh.body.innerHTML = '<div class="m-tb"><span class="muted">' + all.filter(function (s) { return s.active; }).length + ' активних</span><span class="grow"></span>' + offToggle(off, staffOff) + '</div>' +
+      var list = all.filter(function (s) { return staffOff || s.active; }), badPin = ref ? {} : badPinIds(st.a.config_issues);
+      var tb = '<div class="m-tb"><span class="muted">' + all.filter(function (s) { return s.active; }).length + ' активних</span><span class="grow"></span>' + offToggle(off, staffOff) + '</div>';
+      var rowAttrs = function (s) { return { 'data-open': s.id, class: 'clickable' + (s.active ? '' : ' m-off-row'), tabindex: '0' }; };
+      if (ref) {
+        sh.body.innerHTML = refBanner() + tb + rtable([
+          { label: 'ПІБ', cls: 'm-rt-main', html: function (s) { return nameCell(s, 'не працює'); } },
+          { label: 'Посада', html: function (s) { return esc(s.position || lbl('role', s.role)) + (s.department ? '<small class="dim">' + esc(s.department) + '</small>' : ''); } },
+          { label: 'Ролі', html: function (s) { return s.roles ? '<span class="m-roles">' + esc(s.roles) + '</span>' : ''; } },
+          { label: 'Доступ', html: accessHtml },
+          { label: 'PIN', html: function (s) { return pinCell(s); } },
+          { label: 'Лінії', cls: 'm-st-lines', html: function (s) { return '<span class="m-st-edit">' + linesText(s) + icon('edit', 16) + '</span>'; } }
+        ], list, { cls: 'm-wide m-staff m-staff-ref', empty: 'У довіднику немає людей', attrs: rowAttrs }) +
+          '<p class="dim small m-note">На планшеті людина обирає себе й вводить свій PIN з довідника — його перевіряє сервер. Хто працює на лініях і хто має доступ до «Керівництва», визначають ролі ' +
+          '(<a href="#/m/settings">налаштування</a>). «Лінії» обмежують, на яких планшетах людина в списку; порожньо — усі лінії.</p>' +
+          '<p class="dim small m-note">' + icon('send', 16) + ' Листи отримують активні люди з email у довіднику, чия роль або посада є в налаштуванні «Хто отримує листи»' +
+          (S.roles_notify ? ' (зараз: <span class="mono">' + esc(S.roles_notify) + '</span>)' : '') + '. Вибрані «Лінії» обмежують листи про події цими лініями.</p>';
+        return;
+      }
+      sh.body.innerHTML = tb +
         rtable([
-          { label: 'ПІБ', cls: 'm-rt-main', html: function (s) { return '<b>' + esc(s.name) + '</b>' + (s.active ? '' : ' ' + UI.badge('вимкнено', 'muted')); } },
-          { label: 'Посада', html: function (s) { return esc(lbl('role', s.role)); } },
+          { label: 'ПІБ', cls: 'm-rt-main', html: function (s) { return nameCell(s, 'вимкнено'); } },
+          { label: 'Посада', html: function (s) { return esc(s.position || '') + (s.department ? '<small class="dim">' + esc(s.department) + '</small>' : ''); } },
+          { label: 'Роль в обліку', short: 'Роль', html: function (s) { return esc(lbl('role', s.role)) + (s.can_admin ? '<small class="dim">доступ до «Керівництва»</small>' : ''); } },
           { label: 'Лінії', html: linesText },
           { label: 'Email', html: function (s) { return s.email ? '<span class="m-mail">' + esc(s.email) + '</span>' : ''; } },
-          { label: 'PIN', html: function (s) {
-            if (badPin[s.id]) return UI.badge('PIN некоректний', 'bad', { icon: 'alert' }) + '<small class="dim">вхід за PIN не працює</small>';
-            return s.has_pin ? '<span class="m-pin">' + icon('lock', 16) + 'є</span>' : '<span class="dim">без PIN</span>';
-          } }
-        ], list, { empty: 'Людей ще немає', attrs: function (s) { return { 'data-open': s.id, class: 'clickable' + (s.active ? '' : ' m-off-row'), tabindex: '0' }; } }) +
-        '<p class="dim small m-note">Оператор обирає себе на планшеті перед записом. Якщо задано PIN — його треба ввести. «Лінії» обмежують, на яких планшетах людина в списку; порожньо — усі лінії.</p>' +
-        '<p class="dim small m-note">' + icon('send', 16) + ' Листи отримують активні люди з email — за посадою: ' + esc(MAIL_ROLES_TEXT) + '.</p>';
+          { label: 'PIN', html: function (s) { return pinCell(s, badPin); } }
+        ], list, { cls: 'm-staff', empty: 'Людей ще немає', attrs: rowAttrs }) +
+        '<p class="dim small m-note">Людина обирає себе на планшеті перед записом. Якщо задано PIN — його треба ввести: PIN перевіряє сервер, а записи без підтвердженого входу позначаються в журналі. ' +
+        'Керівник входить у «Керівництво» під своїм іменем і зі своїм PIN. «Лінії» обмежують, на яких планшетах людина в списку; порожньо — усі лінії.</p>' +
+        '<p class="dim small m-note">' + icon('send', 16) + ' Листи отримують активні люди з email — за роллю: ' + esc(MAIL_ROLES_TEXT) + '.</p>';
+    }
+    /* режим довідника: змінюються лише «Лінії» (решту веде довідник) */
+    function refForm(s) {
+      var ls = (st.a.lines || []).filter(function (l) { return l.active || s.line_ids.indexOf(l.id) >= 0; }).sort(bySort);
+      var body = '<div class="m-sref-kv">' + UI.kv([
+        ['Посада', esc(s.position || lbl('role', s.role))],
+        s.department ? ['Підрозділ', esc(s.department)] : null,
+        ['Ролі', s.roles ? '<span class="m-roles">' + esc(s.roles) + '</span>' : '<span class="dim">немає</span>'],
+        ['Доступ', accessHtml(s)],
+        ['PIN', pinCell(s)],
+        s.email ? ['Email', '<span class="m-mail">' + esc(s.email) + '</span>'] : null,
+        ['Статус у довіднику', s.active ? 'працює' : 'не працює'],
+        s.synced ? ['Оновлено з довідника', esc(fmt.dt(s.synced))] : null
+      ]) + '</div><div class="form-grid">' +
+        UI.field.chips({ name: 'line_ids', label: 'Лінії', multi: true, value: s.line_ids, className: 'span-2', options: ls.map(function (l) { return { value: l.id, label: l.name }; }),
+          hint: 'Не вибрано жодної — усі лінії (і на планшетах, і в листах)' }) + '</div>' +
+        '<p class="dim small m-note">Решту даних змінюють у довіднику персоналу; після змін натисніть «Оновити зараз».</p>';
+      formModal({
+        title: s.name, body: body,
+        submit: function (v) {
+          return saveRow('staff', { id: s.id, line_ids: v.line_ids || [] }).then(function () { UI.toast('Лінії збережено', { tone: 'ok' }); load(true); return true; });
+        }
+      });
     }
     function staffForm(s) {
       var isNew = !s, ls = (st.a.lines || []).filter(function (l) { return l.active || (s && s.line_ids.indexOf(l.id) >= 0); }).sort(bySort);
       var pinBad = !!(s && badPinIds(st.a.config_issues)[s.id]);
       var body = '<div class="form-grid">' +
         UI.field.text({ name: 'name', label: 'Прізвище та імʼя', value: s ? s.name : '', required: true, className: 'span-2', maxLength: 120 }) +
-        UI.field.select({ name: 'role', label: 'Посада', value: s ? s.role : 'operator', options: UI.options('role') }) +
-        UI.field.email({ name: 'email', label: 'Email', value: s ? s.email : '', maxLength: 200, placeholder: 'необовʼязково',
+        UI.field.text({ name: 'short_name', label: 'ПІБ коротко', value: s ? s.short_name : '', maxLength: 60, placeholder: 'Напр., Коваленко О.', hint: 'Для шапки планшета; порожньо — повне імʼя' }) +
+        UI.field.select({ name: 'role', label: 'Роль в обліку', value: s ? s.role : 'operator', options: UI.options('role'), hint: 'Керівник має доступ до «Керівництва» — зі своїм PIN' }) +
+        UI.field.text({ name: 'position', label: 'Посада', value: s ? s.position : '', maxLength: 120, placeholder: 'Напр., Оператор лінії фасування',
+          datalist: datalistOf(st.a.staff.map(function (x) { return x.position; })) }) +
+        UI.field.text({ name: 'department', label: 'Підрозділ', value: s ? s.department : '', maxLength: 120, placeholder: 'Напр., Цех фасування',
+          datalist: datalistOf(st.a.staff.map(function (x) { return x.department; })) }) +
+        UI.field.email({ name: 'email', label: 'Email', value: s ? s.email : '', maxLength: 200, placeholder: 'необовʼязково', className: 'span-2',
           hint: mailHint(s ? s.role : 'operator', !!(s && s.line_ids.length)) }) +
         UI.field.chips({ name: 'line_ids', label: 'Лінії', multi: true, value: s ? s.line_ids : [], className: 'span-2', options: ls.map(function (l) { return { value: l.id, label: l.name }; }),
           hint: 'Не вибрано жодної — усі лінії (і на планшетах, і в листах)' }) +
         UI.field.password({ name: 'pin', label: s && s.has_pin ? 'Новий PIN' : 'PIN', maxLength: 8, inputmode: 'numeric', attrs: { autocomplete: 'new-password', pattern: '[0-9]*' },
           placeholder: s && s.has_pin && !pinBad ? 'не змінювати' : 'без PIN',
-          hint: pinBad ? 'PIN у Google-таблиці некоректний, вхід за ним не працює — введіть новий (4–8 цифр) або приберіть PIN.' : '4–8 цифр. Оператор вводить його на планшеті.' }) +
+          hint: pinBad ? 'PIN у Google-таблиці некоректний, вхід за ним не працює — введіть новий (4–8 цифр) або приберіть PIN.' :
+            '4–8 цифр. Людина вводить його на планшеті; керівнику PIN потрібен для входу в «Керівництво».' }) +
         (s && s.has_pin ? UI.field.check({ name: 'clear_pin', label: 'Прибрати PIN', value: false, className: 'm-chk-al' }) : '<div></div>') +
         sortField(s) + '<div></div>' + activeField(s) + '</div>';
       formModal({
         title: isNew ? 'Нова людина' : s.name, body: body,
         onOpen: function (md) {
-          // підказка «хто отримує листи» — за вибраною посадою й лініями
+          // підказка «хто отримує листи» — за вибраною роллю й лініями
           var upd = function () {
             var v = UI.readForm(md.body), h = md.body.querySelector('[data-field="email"] .field-hint');
             if (h) h.textContent = mailHint(v.role, !!(v.line_ids && v.line_ids.length));
@@ -2190,13 +2346,27 @@
           return e;
         },
         submit: function (v) {
-          var row = { id: isNew ? Api.newId() : s.id, name: v.name, role: v.role, email: v.email, line_ids: v.line_ids || [] };
+          var row = { id: isNew ? Api.newId() : s.id, name: v.name, short_name: v.short_name, position: v.position, department: v.department, role: v.role, email: v.email, line_ids: v.line_ids || [] };
           if (v.sort !== null) row.sort = v.sort;
           if (!isNew) row.active = !!v.active;
           if (v.pin) row.pin = v.pin;
           if (v.clear_pin) row.clear_pin = true;
           return saveRow('staff', row).then(function () { UI.toast(isNew ? 'Людину додано' : 'Збережено', { tone: 'ok' }); load(true); return true; });
         }
+      });
+    }
+    /* «Оновити зараз»: сервер перечитує довідник (дія staff_sync) і повертає підсумок із зауваженнями */
+    function syncNow() {
+      if (st.busy) return;
+      st.busy = true; st.sync = null; draw();
+      Api.call('staff_sync', {}).then(function (r) {
+        st.busy = false;
+        if (!ctx.alive()) return;
+        if (!r.ok) { st.sync = { error: errText(r) }; draw(); return; }
+        st.sync = r;
+        UI.toast('Список персоналу оновлено', { tone: 'ok' });
+        touched();
+        load(true);
       });
     }
     function load(force) {
@@ -2211,10 +2381,11 @@
       var b = e.target.closest('[data-m]');
       if (!b) return;
       var a = b.getAttribute('data-m');
-      if (a === 'add-staff') { if (st.a) staffForm(null); }
+      if (a === 'add-staff') { if (st.a && !isRef()) staffForm(null); }
+      else if (a === 'staff-sync') syncNow();
       else if (a === 'retry') { st.err = null; draw(); load(true); }
     });
-    bindRows(host, function (sid) { var s = st.a && findIn(st.a.staff, sid); if (s) staffForm(s); });
+    bindRows(host, function (sid) { var s = st.a && findIn(st.a.staff, sid); if (s) { if (isRef()) refForm(s); else staffForm(s); } });
     draw();
     load(false);
     return { onBoot: function (s, meta) { if (!(meta && meta.source === 'queue')) load(false); }, onQueue: function () {} };
@@ -2223,6 +2394,8 @@
   /* ================================= НАЛАШТУВАННЯ ================================= */
   var SGROUPS = [
     { title: 'Підприємство', icon: 'home', keys: ['company', 'tz', 'app_url'] },
+    { id: 'staff', title: 'Персонал і вхід', icon: 'users', keys: ['staff_source', 'staff_ref_employees', 'staff_ref_positions', 'roles_use', 'roles_admin', 'roles_notify',
+      'pin_policy', 'operator_session_hours'] },
     { title: 'Звіти й сповіщення', icon: 'send', keys: ['manager_emails', 'digest_hour', 'digest_mode', 'instant_due', 'instant_checklist', 'instant_repair'] },
     { title: 'ТО і план ППР', icon: 'wrench', keys: ['warn_days', 'warn_pct', 'avg_window_days', 'plan_horizon_days'] },
     { title: 'Чек-листи й робота ліній', icon: 'checklist', keys: ['require_start_checklist', 'require_end_checklist', 'checklist_valid_hours', 'long_run_hours'] },
@@ -2233,9 +2406,20 @@
     digest_mode: 'Коли надсилати звіт', instant_due: 'Лист, коли настав строк ТО', instant_checklist: 'Лист про зауваження в чек-листі', instant_repair: 'Лист про ремонт / аварійну зупинку',
     warn_days: 'Попереджати про ТО за', warn_pct: 'Попереджати з', avg_window_days: 'Середнє напрацювання — за', plan_horizon_days: 'Горизонт плану ППР',
     require_start_checklist: 'Вимагати чек-лист перед запуском', require_end_checklist: 'Вимагати чек-лист при завершенні', checklist_valid_hours: 'Чек-лист запуску чинний',
-    long_run_hours: 'Попереджати про роботу без завершення після', stop_reasons: 'Причини простою', products: 'Продукти / формати', refresh_sec: 'Оновлення даних на планшетах'
+    long_run_hours: 'Попереджати про роботу без завершення після', stop_reasons: 'Причини простою', products: 'Продукти / формати', refresh_sec: 'Оновлення даних на планшетах',
+    staff_source: 'Довідник персоналу', staff_ref_employees: 'Аркуш працівників', staff_ref_positions: 'Аркуш посад',
+    roles_use: 'Хто працює на лініях', roles_admin: 'Хто має доступ до «Керівництва»', roles_notify: 'Хто отримує листи',
+    pin_policy: 'PIN на планшеті', operator_session_hours: 'Вхід на планшеті діє'
   };
-  var SUNIT = { digest_hour: 'год', warn_days: 'дн.', warn_pct: '%', avg_window_days: 'дн.', plan_horizon_days: 'дн.', checklist_valid_hours: 'год', long_run_hours: 'год', refresh_sec: 'с' };
+  /* списки ролей (тип tokens): ролі з довідника або ID посад через пробіл; «-» — нікому */
+  var ROLES_HINT = {
+    roles_use: 'Ці люди є у списку на планшетах ліній. Ролі з довідника або ID посад через пробіл (напр. line.use POS-010); «-» — ніхто.',
+    roles_admin: 'Ці люди входять у «Керівництво» під своїм іменем і зі своїм PIN. Ролі або ID посад через пробіл; «-» — ніхто (лишається аварійний PIN власника).',
+    roles_notify: 'Ці люди отримують усі листи на свій email із довідника. Ролі або ID посад через пробіл; «-» — ніхто.'
+  };
+  var TOKEN_RE = /^[a-z0-9][a-z0-9_\-]*(\.[a-z0-9_\-]+)?$/;
+  function isDash(v) { return /^[\-–—]+$/.test(String(v || '').trim()); }
+  var SUNIT = { digest_hour: 'год', warn_days: 'дн.', warn_pct: '%', avg_window_days: 'дн.', plan_horizon_days: 'дн.', checklist_valid_hours: 'год', long_run_hours: 'год', refresh_sec: 'с', operator_session_hours: 'год' };
   var TZS = ['Europe/Kyiv', 'Europe/Warsaw', 'Europe/Bucharest', 'Europe/Berlin', 'Europe/London', 'UTC'];
   function settingField(m, val) {
     var name = 's_' + m.key, lab = SLABEL[m.key] || m.key, hint = m.note || '';
@@ -2244,7 +2428,16 @@
       case 'num':
         return UI.field.number({ name: name, label: lab, value: val, unit: SUNIT[m.key] || '', hint: hint + (m.min !== undefined && hint.indexOf(nf(m.min) + '–') < 0 ? '. Допустимо: ' + nf(m.min) + '–' + nf(m.max) + '.' : '') });
       case 'choice':
+        if (m.key === 'pin_policy') {
+          return UI.field.select({ name: name, label: lab, value: val, hint: 'Коли людина обирає себе на планшеті. PIN, який усе ж введено, сервер перевіряє завжди',
+            options: (m.values || []).map(function (x) { return { value: x, label: lbl('pin_policy', x) || x }; }) });
+        }
         return UI.field.select({ name: name, label: lab, value: val, hint: m.key === 'digest_mode' ? 'Щоденний звіт на email керівництва' : hint, options: (m.values || []).map(function (x) { return { value: x, label: x === 'always' ? 'Щодня' : x === 'if_any' ? 'Лише коли є що повідомити' : x }; }) });
+      case 'tokens':
+        return UI.field.text({ name: name, label: lab, value: val, hint: ROLES_HINT[m.key] || hint, className: 'span-2', maxLength: 500, attrs: { autocapitalize: 'none', spellcheck: 'false' } });
+      case 'sheet':
+        return UI.field.text({ name: name, label: lab, value: val, className: 'span-2', maxLength: 500, placeholder: 'https://docs.google.com/spreadsheets/d/…',
+          hint: 'Посилання на Google-таблицю довідника або її ID. Порожньо — людей ведуть вручну в розділі «Персонал».', attrs: { autocapitalize: 'none', spellcheck: 'false' } });
       case 'list':
         return UI.field.textarea({ name: name, label: lab, value: (val || []).join('\n'), rows: 5, className: 'span-2', hint: 'Кожен пункт з нового рядка.', maxLength: 4000 });
       case 'emails':
@@ -2262,21 +2455,56 @@
       case 'bool': return !!raw;
       case 'list': return String(raw || '').split(/\r?\n|;/).map(function (x) { return x.trim(); }).filter(Boolean);
       case 'emails': return String(raw || '').split(/[,;\s]+/).map(function (x) { return x.trim().toLowerCase(); }).filter(Boolean);
+      case 'tokens': return isDash(raw) ? '-' : U.roleTokens(String(raw || '')).join(' ');
+      case 'sheet': return String(raw || '').trim();
       default: return raw;
     }
   }
   function settingsView(p, host, ctx) {
     var sh = shell(host, 'settings', { title: 'Налаштування', actions: actBtn('save', 'Зберегти', 'check', { tone: 'primary' }) });
-    var st = { a: cache.admin, err: null, notices: null, digest: null };
+    var st = { a: cache.admin, err: null, notices: null, digest: null, src: null, srcBusy: false };
+    // службові ключі (sheet_url, staff_synced_at, staff_sync_note) у формі не показуються й на сервер не надсилаються
     var META = LinesCore.SETTINGS_META.filter(function (m) { return !m.service; });
+    var SRC_KEYS = ['staff_source', 'staff_ref_employees', 'staff_ref_positions'];
     function cur() { return (st.a && st.a.settings) || {}; }
+    /* особистий вхід і аварійний PIN власника — коротко, над полями групи «Персонал і вхід» */
+    function staffIntro() {
+      return '<div class="box info m-set-intro">' + icon('info') + '<div>' +
+        '<p><b>Особистий вхід.</b> Кожен входить під своїм іменем і зі своїм PIN: працівник — на планшеті лінії, керівник — у «Керівництво». ' +
+        'PIN перевіряє сервер, і кожен запис отримує позначку, чи підтверджено особу автора.</p>' +
+        '<p><b>Аварійний PIN власника</b> ' + (App.mode() === 'local' ? '(у демо-режимі — 1234)' : '(меню таблиці «Облік ліній» → «Показати токен і PIN»)') +
+        ' — на випадок, коли особистий вхід не працює. Він відкриває «Керівництво», але записи, зроблені з ним, лишаються без підтвердженої особи.</p>' +
+        '<p class="small">Списки ролей діють, коли підключено довідник персоналу. Без нього на лініях працюють усі зі списку «Персонал», а доступ до «Керівництва» дає роль «Керівник».</p></div></div>';
+    }
+    /* адреса довідника: поле + «Перевірити й підключити» + стан підключення й підсумок останньої перевірки */
+    function sourceField(m, val) {
+      return '<div class="span-2 m-src">' + settingField(m, val) +
+        '<div class="m-src-act"><button type="button" class="btn sm" data-m="staff-connect">' + icon('link', 18) + '<span>Перевірити й підключити</span></button>' +
+        '<span class="m-src-st"></span></div><div class="m-src-res" aria-live="polite"></div></div>';
+    }
+    function drawSrc() {
+      var S = cur(), stEl = sh.body.querySelector('.m-src-st'), resEl = sh.body.querySelector('.m-src-res'), btn = sh.body.querySelector('[data-m="staff-connect"]');
+      if (btn) { btn.disabled = !!st.srcBusy; btn.querySelector('span').textContent = st.srcBusy ? 'Перевіряємо…' : 'Перевірити й підключити'; }
+      if (stEl) {
+        stEl.setAttribute('data-src-state', S.staff_ref ? 'ref' : 'manual');
+        stEl.innerHTML = S.staff_ref ? icon('check', 16) + '<span>Підключено · ' + esc(syncedText(S)) + ' · <a href="#/m/staff">Персонал</a></span>' :
+          '<span class="dim">Не підключено — людей ведуть вручну</span>';
+      }
+      if (resEl) {
+        resEl.innerHTML = (S.staff_ref && syncFailed(S) && !st.src ? '<div class="box warn m-sync" data-sync="failed" role="status">' + icon('alert') + '<span><b>Останнє оновлення не вдалося.</b> ' +
+          esc(S.staff_sync_note) + '</span></div>' : '') + syncHtml(st.src);
+      }
+    }
     function formHtml() {
       var S = cur(), used = {};
-      var groups = SGROUPS.map(function (g) { return { title: g.title, icon: g.icon, metas: g.keys.map(function (k) { used[k] = 1; return META.filter(function (m) { return m.key === k; })[0]; }).filter(Boolean) }; });
+      var groups = SGROUPS.map(function (g) { return { id: g.id, title: g.title, icon: g.icon, metas: g.keys.map(function (k) { used[k] = 1; return META.filter(function (m) { return m.key === k; })[0]; }).filter(Boolean) }; });
       var rest = META.filter(function (m) { return !used[m.key]; });
       if (rest.length) groups.push({ title: 'Інше', icon: 'sliders', metas: rest });
       return '<div class="m-set" data-track-dirty>' + groups.map(function (g) {
-        return card(g.title, '<div class="form-grid">' + g.metas.map(function (m) { return settingField(m, has(S, m.key) ? S[m.key] : m.def); }).join('') + '</div>', { icon: g.icon });
+        return card(g.title, (g.id === 'staff' ? staffIntro() : '') + '<div class="form-grid">' + g.metas.map(function (m) {
+          var val = has(S, m.key) ? S[m.key] : m.def;
+          return m.key === 'staff_source' ? sourceField(m, val) : settingField(m, val);
+        }).join('') + '</div>', { icon: g.icon, cls: g.id ? 'm-set-' + g.id : '' });
       }).join('') + '<div class="form-actions m-set-act"><button type="button" class="btn primary" data-m="save">' + icon('check') + '<span>Зберегти налаштування</span></button></div></div>';
     }
     function connHtml() {
@@ -2297,7 +2525,7 @@
       return '<div class="m-svc">' +
         '<div class="m-svc-i"><div><b>Перерахувати мотогодини й строки</b><p class="dim small">Якщо журнали правили прямо в таблиці: перерахунок станів ліній, мотогодин, лічильників і строків ТО з журналів.</p></div>' + actBtn('recompute', 'Перерахувати', 'refresh') + '</div>' +
         (App.mode() === 'local' ? '<div class="m-svc-i"><div><b>Скинути демо-дані</b><p class="dim small">Стерти всі записи демо-режиму на цьому пристрої й створити демо-дані заново на сьогодні.</p></div>' + actBtn('reset-demo', 'Скинути', 'trash', { tone: 'danger' }) + '</div>' : '') +
-        '<div class="m-svc-i"><div><b>Вийти з режиму керівника</b><p class="dim small">На цьому пристрої знову знадобиться PIN керівника.</p></div><button type="button" class="btn sm" data-m-logout>' + icon('logout', 18) + '<span>Вийти</span></button></div></div>';
+        '<div class="m-svc-i"><div><b>Вийти з режиму керівника</b><p class="dim small">Щоб повернутися, треба буде знову ввійти зі своїм PIN.</p></div><button type="button" class="btn sm" data-m-logout>' + icon('logout', 18) + '<span>Вийти</span></button></div></div>';
     }
     function noticesHtml() {
       var n = st.notices;
@@ -2335,6 +2563,7 @@
         card('Щоденний звіт — попередній перегляд', '<div class="m-dg">' + digestHtml() + '</div>', { icon: 'file' }) +
         card('Журнал сповіщень', '<div class="m-nt">' + noticesHtml() + '</div>', { icon: 'send', hint: 'останні 100', act: actBtn('notices', 'Оновити', 'refresh') });
       fillFrame();
+      drawSrc();
     }
     function fillFrame() {
       var f = sh.body.querySelector('.m-dg-frame');
@@ -2349,13 +2578,12 @@
       st.digest = { loading: true }; part('.m-dg', digestHtml());
       Api.call('digest_preview', {}).then(function (r) { if (!ctx.alive()) return; st.digest = r; part('.m-dg', digestHtml()); fillFrame(); });
     }
-    function save() {
-      var root = sh.body.querySelector('.m-set');
-      if (!root) return;
+    /* змінені значення форми → {vals, errs}; only — лише ці ключі */
+    function collect(root, only) {
       var v = UI.readForm(root), S = cur(), vals = {}, errs = {};
       META.forEach(function (m) {
         var k = 's_' + m.key;
-        if (!has(v, k)) return;
+        if (!has(v, k) || (only && only.indexOf(m.key) < 0)) return;
         if (m.type === 'num') {
           var sp = {}; sp[k] = { required: true, min: m.min, max: m.max, int: !!m.int };
           numErrs(root, v, errs, sp);
@@ -2365,20 +2593,74 @@
         if (m.type === 'emails') { var bad = nv.filter(function (x) { return !U.isEmail(x); }); if (bad.length) { errs[k] = 'Невірний email: ' + bad[0]; return; } }
         if (m.key === 'company' && !nv) { errs[k] = 'Вкажіть назву'; return; }
         if (m.type === 'tz' && !nv) { errs[k] = 'Вкажіть часовий пояс, напр. Europe/Kyiv'; return; }
+        if (m.type === 'tokens' && nv !== '-') {
+          var wrongT = nv.split(' ').filter(function (x) { return x && !TOKEN_RE.test(x); });
+          if (wrongT.length) { errs[k] = '«' + wrongT[0].slice(0, 40) + '» не схоже на роль чи ID посади (напр. line.use або POS-010)'; return; }
+        }
+        if (m.type === 'sheet' && nv && !U.sheetId(nv)) { errs[k] = 'Вкажіть посилання на Google-таблицю довідника або її ID'; return; }
         if (JSON.stringify(nv) !== JSON.stringify(has(S, m.key) ? S[m.key] : m.def)) vals[m.key] = nv;
       });
-      if (UI.setErrors(root, errs)) { UI.toast('Виправте позначені поля', { tone: 'warn' }); return; }
+      return { vals: vals, errs: errs };
+    }
+    /* порожня адреса замість підключеного довідника — це відключення: перепитати */
+    function confirmOff(vals) {
+      if (!has(vals, 'staff_source') || vals.staff_source || !cur().staff_source) return Promise.resolve(true);
+      return UI.confirm({ title: 'Відключити довідник персоналу?', danger: true, ok: 'Відключити',
+        text: 'Людей знову вестимуть вручну в розділі «Персонал»: діятимуть лише записи, заведені вручну, а вхід із PIN з довідника перестане працювати.' });
+    }
+    function srcResult(r, src) {
+      return r.staff_sync || { done: src ? 'Довідник підключено. Перевірте список у розділі «Персонал».' : 'Довідник відключено — людей знову ведуть вручну в розділі «Персонал».' };
+    }
+    function save() {
+      var root = sh.body.querySelector('.m-set');
+      if (!root) return;
+      var c = collect(root), vals = c.vals;
+      if (UI.setErrors(root, c.errs)) { UI.toast('Виправте позначені поля', { tone: 'warn' }); return; }
       if (!Object.keys(vals).length) { App.setDirty(false); UI.toast('Змін немає', { tone: 'info', ms: 2000 }); return; }
-      var btns = UI.qsa('[data-m="save"]', host);
-      btns.forEach(function (b) { b.disabled = true; });
-      Api.call('settings_save', { values: vals }).then(function (r) {
-        btns.forEach(function (b) { b.disabled = false; });
-        if (!r.ok) { UI.alert({ title: 'Налаштування не збережено', text: errText(r) }); return; }
-        if (st.a) st.a.settings = r.settings;
-        App.setDirty(false);
-        UI.toast('Налаштування збережено', { tone: 'ok' });
-        touched();
-        if (ctx.alive()) { draw(); loadDigest(); }
+      confirmOff(vals).then(function (yes) {
+        if (!yes) return;
+        var btns = UI.qsa('[data-m="save"]', host);
+        btns.forEach(function (b) { b.disabled = true; });
+        Api.call('settings_save', { values: vals }).then(function (r) {
+          btns.forEach(function (b) { b.disabled = false; });
+          if (!r.ok) { UI.alert({ title: 'Налаштування не збережено', text: errText(r) }); return; }
+          if (st.a) st.a.settings = r.settings;
+          // змінено адресу довідника — сервер перевірив його й оновив персонал: показати підсумок
+          var srcCh = has(vals, 'staff_source');
+          if (srcCh) st.src = srcResult(r, vals.staff_source);
+          App.setDirty(false);
+          UI.toast('Налаштування збережено', { tone: 'ok' });
+          touched();
+          if (ctx.alive()) { draw(); loadDigest(); if (srcCh) load(true); }
+        });
+      });
+    }
+    /* «Перевірити й підключити»: зберігає лише адресу довідника й назви його аркушів — сервер перевіряє довідник,
+       оновлює з нього персонал і повертає підсумок (staff_sync). Адреса та сама — просто перечитує довідник.
+       Решта форми не перемальовується: незбережені зміни в інших полях лишаються */
+    function connectSource() {
+      var root = sh.body.querySelector('.m-set');
+      if (!root || st.srcBusy) return;
+      var c = collect(root, SRC_KEYS), vals = c.vals, e = {};
+      var src = String(UI.readForm(root).s_staff_source || '').trim();
+      SRC_KEYS.forEach(function (k) { if (c.errs['s_' + k]) e['s_' + k] = c.errs['s_' + k]; });
+      if (!src && !cur().staff_source && !e.s_staff_source) e.s_staff_source = 'Вкажіть посилання на Google-таблицю довідника або її ID';
+      if (UI.setErrors(root, e)) return;
+      confirmOff(vals).then(function (yes) {
+        if (!yes) return;
+        var same = !Object.keys(vals).length;
+        st.srcBusy = true; st.src = null; drawSrc();
+        (same ? Api.call('staff_sync', {}) : Api.call('settings_save', { values: vals })).then(function (r) {
+          st.srcBusy = false;
+          if (!ctx.alive()) return;
+          if (!r.ok) { st.src = { error: errText(r) }; drawSrc(); return; }
+          if (!same && st.a) st.a.settings = r.settings;
+          st.src = same ? r : srcResult(r, src);
+          drawSrc();
+          App.setDirty(Object.keys(collect(root).vals).length > 0);
+          touched();
+          loadAdmin(true).then(function (a) { if (ctx.alive() && a.ok) { st.a = a; drawSrc(); } });
+        });
       });
     }
     function load(force) {
@@ -2394,6 +2676,7 @@
       if (!b) return;
       var a = b.getAttribute('data-m');
       if (a === 'save') save();
+      else if (a === 'staff-connect') connectSource();
       else if (a === 'retry') { st.err = null; draw(); load(true); }
       else if (a === 'notices') loadNotices();
       else if (a === 'digest') loadDigest();
@@ -2432,10 +2715,10 @@
 
   /* ================================= МАРШРУТИ ================================= */
   var VIEW_FN = { overview: overviewView, maintenance: maintView, journal: journalView, checks: checksView, equipment: equipmentView, staff: staffView, settings: settingsView };
-  /* доступ лише з PIN керівника */
+  /* доступ лише після входу керівника (особистий PIN або аварійний PIN власника) */
   function gated(host, ctx, fn) {
     if (Api.isAdmin()) return fn();
-    host.innerHTML = UI.spinner('Потрібен PIN керівника…');
+    host.innerHTML = UI.spinner('Потрібен вхід керівника…');
     return App.requireAdmin().then(function (ok) {
       if (!ctx.alive()) return null;
       if (!ok) { App.go('#/', { replace: true }); return null; }

@@ -5,10 +5,13 @@
      #/line/:id/check/:occasion  — чек-лист start | changeover | end
      #/line/:id/work             — запис роботи (?rule=R1&type=to&unit=U1&mode=repair)
      #/line/:id/history          — історія лінії за 14 днів
-   Усі записи — Api.write (офлайн-черга) після App.requireOperator.
+   Усі записи — Api.write (офлайн-черга) після App.requireOperator. Люди — лише зі списку персоналу
+   (вільного тексту немає): staff_id запису — хто записав (за ним сервер позначає підтвердження особи),
+   performer_id роботи — виконавець зі списку.
    Глобал Operator — форми для повторного використання (напр., у розділі керівництва):
      Operator.openWorkForm(opts), Operator.openReadings(lineId), Operator.showCheck(id, ts),
-     Operator.showWork(work), Operator.showDue(ruleId), Operator.stripHtml(segs, fromMs, toMs, o).
+     Operator.showWork(work), Operator.showDue(ruleId), Operator.stripHtml(segs, fromMs, toMs, o),
+     Operator.authBadge(auth, o), Operator.staffOptions(keepId), Operator.recorderId(op).
    ===================================================================== */
 var Operator = (function () {
   'use strict';
@@ -61,13 +64,36 @@ var Operator = (function () {
     return '';
   }
   function minutesSince(v) { var t = tms(v); return isNaN(t) ? null : Math.max(0, Math.round((nowMs() - t) / MIN)); }
-  function staffIdByName(name) {
-    var n = String(name || '').trim().toLowerCase();
-    if (!n || !App.state) return '';
-    var hit = (App.state.staff || []).filter(function (s) { return String(s.name || '').trim().toLowerCase() === n; })[0];
-    return hit ? hit.id : '';
+  /* люди зі списку персоналу з доступом до роботи на лініях — варіанти поля «Виконавець» (вільного тексту немає).
+     keepId — показати й цю людину, навіть якщо вона вже не активна (напр., чинний оператор). Однакові ПІБ — з посадою */
+  function staffOptions(keepId) {
+    var list = App.state ? (App.state.staff || []).filter(function (s) { return (s.active !== false && s.can_use !== false) || (!!keepId && s.id === keepId); }) : [];
+    var seen = {}, key = function (s) { return String(s.name || '').trim().toLowerCase(); };
+    list.forEach(function (s) { seen[key(s)] = (seen[key(s)] || 0) + 1; });
+    return list.map(function (s) { return { value: s.id, label: s.name + (seen[key(s)] > 1 && s.position ? ' — ' + s.position : '') }; });
   }
-  function staffNames() { return App.state ? (App.state.staff || []).filter(function (s) { return s.active !== false; }).map(function (s) { return s.name; }) : []; }
+  function staffName(id) { var s = id ? App.staff(id) : null; return s ? s.name : ''; }
+  /* хто записує (staff_id запису): оператор планшета; у розділі керівництва без оператора — керівник з особистим
+     входом; інакше порожньо (сервер позначить запис «немає в списку персоналу») */
+  function recorderId(op) {
+    if (op && op.staff_id) return op.staff_id;
+    var a = Api.adminInfo();
+    return a && a.kind === 'staff' ? a.staff_id : '';
+  }
+  /* позначка підтвердження особи в записі (поле auth): замок — вхід із PIN; коротка позначка — усе, що не PIN;
+     старі записи (поле порожнє) — нічого. o.full — повний текст (вікна деталей) */
+  var AUTH_SHORT = { none: 'без PIN', offline: 'офлайн', unverified: 'не підтверджено', unknown: 'немає в списку' };
+  var AUTH_TONE = { none: 'muted', offline: 'warn', unverified: 'warn', unknown: 'bad' };
+  function authBadge(auth, o) {
+    auth = String(auth || '');
+    if (!auth) return '';
+    var full = UI.label('auth', auth);
+    if (auth === 'pin') {
+      return '<span class="auth-lock" data-auth="pin" title="Особу підтверджено PIN">' + icon('lock', 16) + (o && o.full ? '<span>підтверджено PIN</span>' : '<span class="auth-sr">PIN</span>') + '</span>';
+    }
+    return '<span class="badge auth-badge b-' + (AUTH_TONE[auth] || 'muted') + '" data-auth="' + esc(auth) + '" title="' + esc('Підтвердження особи: ' + full) + '">' +
+      esc(o && o.full ? full : (AUTH_SHORT[auth] || full)) + '</span>';
+  }
   function unitName(id) { var u = App.unit(id); return u ? u.name : ''; }
   function optsOf(it) { return Array.isArray(it.options) ? it.options : (it.options ? String(it.options).split(';').map(function (x) { return x.trim(); }).filter(Boolean) : []); }
 
@@ -266,7 +292,7 @@ var Operator = (function () {
     return out;
   }
   function recHtml(x) {
-    var r = x.r, v = r.void ? ' op-void' : '', vb = r.void ? UI.badge('анульовано', 'muted') : '';
+    var r = x.r, v = r.void ? ' op-void' : '', vb = authBadge(r.auth) + (r.void ? UI.badge('анульовано', 'muted') : '');
     var time = '<span class="op-rec-time">' + esc(fmt.time(new Date(x.ts))) + '</span>';
     if (x.k === 'event') {
       var dur = r.void ? '' : fmt.duration((x.end || nowMs()) - x.ts);
@@ -842,7 +868,7 @@ var Operator = (function () {
      наступної людини не записувались від її імені (крім випадку, коли вона ще працює на іншій лінії цього планшета) */
   function endShift(lineId, op) {
     var cur = App.operator(), nm = function (x) { return String(x || '').trim().toLowerCase(); };
-    if (!cur || (op && nm(op.name) !== nm(cur.name))) return;
+    if (!cur || (op && op.staff_id !== cur.staff_id)) return;
     var elsewhere = App.lines().some(function (x) {
       if (x.id === lineId) return false;
       var s = App.lineStatus(x.id);
@@ -919,6 +945,7 @@ var Operator = (function () {
      ФОРМА РОБОТИ (модальна або на сторінці)
      opts: {line_id, mode:'free'|'repair'|'maint'|'rule'|'clean'|'setup', rule_id, rule_ids, work_type, unit_id,
             title, cause, description, product, started, finished, downtime_min, operator:{name, staff_id},
+            performer_id (типово — оператор), recorder_id (хто записує; типово — оператор, див. recorderId),
             requireOperator (true), heading, submitLabel}
      → Promise<{ids, works, writes} | null>
      ===================================================================== */
@@ -944,6 +971,7 @@ var Operator = (function () {
     if (st.sel.length === 1) { var r0 = App.rule(st.sel[0]); if (!o.work_type) st.type = r0.work_type || st.type; if (!o.unit_id) st.unit = r0.unit_id || ''; }
     if (mode === 'maint' && !st.type) st.type = 'to';
     var op = o.operator || App.operator();
+    var perf0 = o.performer_id || (op && op.staff_id) || '';
     var fin = o.finished ? UI.toDate(o.finished) : now();
     var sta = o.started ? UI.toDate(o.started) : null;
     if (sta && fin && sta.getTime() > fin.getTime()) sta = fin;
@@ -977,7 +1005,7 @@ var Operator = (function () {
       '<div class="span-2" data-wf="params">' + UI.field.text({ name: 'params', label: 'Параметри налаштування', maxLength: 2000, placeholder: 'Напр., доза 302 г; 24 пл./хв' }) + '</div>' +
       '<div class="span-2" data-wf="product">' + UI.field.text({ name: 'product', label: 'Продукт / формат', value: o.product || '', datalist: recentProducts(), maxLength: 200 }) + '</div>' +
       '<div class="span-2 op-meters-wf" data-wf="meters"></div>' +
-      UI.field.text({ name: 'performer', label: 'Виконавець', required: true, value: op ? op.name : '', datalist: staffNames(), maxLength: 120 }) +
+      UI.field.select({ name: 'performer_id', label: 'Виконавець', required: true, value: perf0, options: staffOptions(perf0), placeholder: 'Оберіть зі списку персоналу' }) +
       UI.field.number({ name: 'downtime_min', label: 'Простій лінії, хв', value: o.downtime_min, hint: 'Скільки лінія не працювала через цю роботу' }) +
       UI.field.datetime({ name: 'started', label: 'Початок', value: sta || '', hint: 'Необов’язково' }) +
       UI.field.datetime({ name: 'finished', label: 'Завершено', required: true, value: fin }) +
@@ -1070,8 +1098,8 @@ var Operator = (function () {
       if (!many && !v.work_type) e.work_type = 'Оберіть вид роботи';
       if (!many && !v.title) e.title = 'Коротко опишіть, що зроблено';
       if (mode === 'repair' && !v.cause) e.cause = 'Вкажіть причину або несправність';
-      var askWho = !v.performer && o.requireOperator !== false && !App.operator();
-      if (!v.performer && !askWho) e.performer = 'Вкажіть, хто виконав роботу';
+      var askWho = !v.performer_id && o.requireOperator !== false && !App.operator();
+      if (!v.performer_id && !askWho) e.performer_id = 'Оберіть, хто виконав роботу';
       // час, який не змінювали вручну, — точний: «Завершено» = мить збереження, «Початок» = початок стану
       var f = touched.finished || o.finished ? tms(v.finished) : n;
       var s0 = touched.started ? (v.started ? tms(v.started) : null) : (sta ? sta.getTime() : null);
@@ -1101,17 +1129,19 @@ var Operator = (function () {
         UI.setErrors(root, le);
         return false;
       }) : Promise.resolve(true);
-      var needOp = o.requireOperator === false ? Promise.resolve(op || { name: v.performer, staff_id: staffIdByName(v.performer) }) : App.requireOperator(l.id);
+      // хто записує: оператор планшета (його й спитаємо, якщо ще не вибрано); у розділі керівництва оператора може не бути
+      var needOp = o.requireOperator === false ? Promise.resolve(op || null) : App.requireOperator(l.id);
       return confirmLower.then(function (yes) {
         if (!yes) return false;
         return needOp.then(function (who) {
-          if (!who) return false;
-          if (!v.performer) { v.performer = who.name; var pi = q('input[name="performer"]'); if (pi) pi.value = who.name; }
-          var perfId = who.name === v.performer ? (who.staff_id || '') : staffIdByName(v.performer);
+          if (!who && o.requireOperator !== false) return false;
+          var perfId = v.performer_id || (who ? who.staff_id : '');
+          if (!v.performer_id && perfId) { var ps = q('select[name="performer_id"]'); if (ps) ps.value = perfId; }
           var base = {
             line_id: l.id, description: v.description, cause: TYPE_FIELDS.cause[v.work_type] || mode === 'repair' || many ? v.cause : '',
             parts: TYPE_FIELDS.parts[v.work_type] || many ? v.parts : '', params: TYPE_FIELDS.params[v.work_type] ? v.params : '',
-            product: TYPE_FIELDS.product[v.work_type] ? v.product : '', performer: v.performer, staff_id: perfId,
+            product: TYPE_FIELDS.product[v.work_type] ? v.product : '', performer: staffName(perfId) || (who && who.staff_id === perfId ? who.name : ''),
+            performer_id: perfId, staff_id: o.recorder_id !== undefined ? o.recorder_id : recorderId(who),
             started: s0 !== null && !isNaN(s0) ? new Date(s0).toISOString() : undefined, ts: new Date(f).toISOString(), status: 'done'
           };
           var works = [];
@@ -1237,7 +1267,7 @@ var Operator = (function () {
               return false;
             }
             vals.forEach(function (x) {
-              var p = { line_id: lineId, meter_id: x.m.id, value: x.v, mode: x.m.mode || 'abs', operator: op.name, note: v.note };
+              var p = { line_id: lineId, meter_id: x.m.id, value: x.v, mode: x.m.mode || 'abs', operator: op.name, staff_id: op.staff_id || '', note: v.note };
               if (lowerThanLast(x.m, x.v)) p.reset = true;
               write('reading', p);
             });
@@ -1386,7 +1416,8 @@ var Operator = (function () {
       body += '<section class="op-sec op-wb"><h2 class="op-sec-t"><span class="op-sec-n">' + icon('wrench', 18) + '</span>Запис про ' + chk + '</h2><div class="op-item">' +
         UI.field.check({ name: 'wb_on', label: 'Записати роботу з ' + chk + ' в історію лінії', value: true }) +
         '<div class="op-wb-f">' + UI.field.textarea({ name: 'wb_params', label: 'Параметри налаштування', rows: 2, maxLength: 2000, placeholder: 'Напр., формат ПЕТ 500 мл; доза 503 г; 22 пл./хв' }) +
-        UI.field.text({ name: 'wb_perf', label: 'Хто налаштовував', value: op0 ? op0.name : '', datalist: staffNames(), maxLength: 120 }) +
+        UI.field.select({ name: 'wb_perf_id', label: 'Хто налаштовував', value: op0 ? op0.staff_id : '', options: staffOptions(op0 && op0.staff_id),
+          placeholder: 'Той, хто проходить чек-лист' }) +
         '<p class="field-hint">Початок — ' + esc(fmt.dt(s.since)) + ' (коли лінія перейшла в «Налаштування»).</p></div></div></section>';
     }
     var foot = '<div class="op-ck-foot"><div class="op-ck-prog"><div class="op-ck-prog-t" id="ckProgT"></div>' +
@@ -1487,7 +1518,7 @@ var Operator = (function () {
           if (!ctx.alive()) return;
           var o2 = op || App.operator();
           root.querySelector('#ckWho').innerHTML = o2 ? esc(o2.name) : '<span class="dim">оператора не вибрано</span>';
-          var wp = root.querySelector('input[name="wb_perf"]'); if (wp && o2 && !wp.value) wp.value = o2.name;
+          var wp = root.querySelector('select[name="wb_perf_id"]'); if (wp && o2 && !wp.value) wp.value = o2.staff_id;
         });
       } else if (a === 'go') submit();
     });
@@ -1658,11 +1689,11 @@ var Operator = (function () {
       // робота з налаштування / переналаштування (як у журналі робіт)
       var wbOn = root.querySelector('input[name="wb_on"]');
       if (workBlock && c.state === 'run' && wbOn && wbOn.checked && cur.state === 'setup') {
-        var perf = (root.querySelector('input[name="wb_perf"]').value || op.name).trim();
+        var perfId = (root.querySelector('select[name="wb_perf_id"]') || {}).value || op.staff_id || '';
         var wt = occ === 'changeover' ? 'changeover' : 'setup';
         var w = { id: Api.newId(), line_id: l.id, work_type: wt, title: UI.label('work_type', wt) + (product ? ' на ' + product : ''),
-          params: root.querySelector('textarea[name="wb_params"]').value.trim(), product: product, performer: perf,
-          staff_id: perf === op.name ? (op.staff_id || '') : staffIdByName(perf), status: 'done', ts: now().toISOString() };
+          params: root.querySelector('textarea[name="wb_params"]').value.trim(), product: product, performer: staffName(perfId) || op.name,
+          performer_id: perfId, staff_id: op.staff_id || '', status: 'done', ts: now().toISOString() };
         if (cur.since) w.started = UI.toDate(cur.since).toISOString();
         if (wt === 'changeover' && cur.since) w.downtime_min = minutesSince(cur.since);
         Object.keys(w).forEach(function (k) { if (w[k] === '') delete w[k]; });
@@ -1706,9 +1737,11 @@ var Operator = (function () {
     var head = UI.kv([
       ['Результат', check.result ? UI.badge(UI.label('check_result', check.result), RESULT_TONE[check.result] || 'muted') : '<span class="dim">ще не оцінено (у черзі)</span>'],
       ['Завершено', esc(fmt.datetime(check.ts)) + (dur ? ' <span class="dim">· тривав ' + esc(dur) + '</span>' : '')],
-      ['Оператор', esc(check.operator || '')], ['Продукт', esc(check.product || '')],
+      ['Оператор', esc(check.operator || '')],
+      check.auth ? ['Підтвердження особи', authBadge(check.auth, { full: true })] : null,
+      ['Продукт', esc(check.product || '')],
       check.comment ? ['Коментар', esc(check.comment)] : null,
-      check.void ? ['Анульовано', esc(check.void_note || 'так')] : null
+      check.void ? ['Анульовано', esc(check.void_note || 'так') + (check.void_by ? ' <span class="dim">· ' + esc(check.void_by) + '</span>' : '')] : null
     ]);
     if (!answers.length) return head + '<div class="op-empty op-mt">' + icon('info', 20) + '<span>Відповідей немає.</span></div>';
     return head + secs.map(function (k) {
@@ -1765,6 +1798,8 @@ var Operator = (function () {
       w.params ? ['Параметри', esc(w.params)] : null,
       w.product ? ['Продукт', esc(w.product)] : null,
       ['Виконавець', esc(w.performer || '')],
+      w.staff_id && w.staff_id !== w.performer_id && staffName(w.staff_id) ? ['Записав', esc(staffName(w.staff_id))] : null,
+      w.auth ? ['Підтвердження особи', authBadge(w.auth, { full: true })] : null,
       ['Початок', w.started ? esc(fmt.datetime(w.started)) : ''],
       ['Завершено', esc(fmt.datetime(w.ts))],
       dur ? ['Тривалість', esc(dur)] : null,
@@ -1772,7 +1807,7 @@ var Operator = (function () {
       w.hours_at !== null && w.hours_at !== undefined ? ['Мотогодини лінії', esc(fmt.hours(w.hours_at, 1))] : null,
       w.meter_at !== null && w.meter_at !== undefined ? ['Лічильник', esc(numText(w.meter_at))] : null,
       ['Статус', esc(UI.label('work_status', w.status || 'done'))],
-      w.void ? ['Анульовано', esc(w.void_note || 'так')] : null
+      w.void ? ['Анульовано', esc(w.void_note || 'так') + (w.void_by ? ' <span class="dim">· ' + esc(w.void_by) + '</span>' : '')] : null
     ]);
     return UI.modal({ title: w.title || 'Робота', size: 'md', className: 'op-modal', body: body, actions: [{ label: 'Закрити', tone: 'primary', value: null }] }).result;
   }
@@ -1888,6 +1923,9 @@ var Operator = (function () {
     stripHtml: stripHtml,
     evalItem: evalItem,
     needStartCheck: needStartCheck,
-    ranSinceOff: ranSinceOff
+    ranSinceOff: ranSinceOff,
+    authBadge: authBadge,
+    staffOptions: staffOptions,
+    recorderId: recorderId
   };
 })();

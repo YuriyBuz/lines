@@ -3,11 +3,18 @@
  * Запуск: cd lines && npm run test:e2e   (Playwright — глобальний пакет; без нього браузерні тести
  * пропускаються з поясненням). Кожен сценарій — свій сервер на випадковому порту і свій контекст.
  * Сценарії: демо-режим (майстер, повна зміна оператора, гонка черги Api.write, керівник, «Назад» із
- * незбереженого чек-листа, подвійний дотик, 360 px); віддалений режим (майстер з адресою й токеном →
- * рядки в аркушах, «аварія» зʼєднання з чергою та ідемпотентним повтором, резервний канал JSONP і
- * завеликий для нього запис, PWA-старт без мережі, ТО з екрана лінії, анулювання
- * в журналі); у кожному — жодних помилок у консолі браузера. Без браузера: захист службових адрес
- * емулятора (лише цей компʼютер, без CORS, команди — лише POST JSON) і режим «мережі немає». */
+ * незбереженого чек-листа, подвійний дотик, 360 px); довідник персоналу в демо-режимі (вибір людини лише
+ * зі списку, вхід за особистим PIN — невірний, вірний, пауза після невдалих спроб, токен перестав діяти;
+ * позначка довіри в записах; «Керівництво» — особистий вхід і аварійний PIN власника, з сеансу оператора PIN
+ * питають завжди; сеанс людини, якої вже немає в списку; виконавець роботи зі списку; KPI й фільтр журналу
+ * «лише слабкі»; «Персонал» вручну і з довідника; налаштування «Персонал і вхід»; PIN ніде не зберігається);
+ * віддалений режим (майстер з адресою й токеном → рядки в аркушах, «аварія» зʼєднання з чергою та
+ * ідемпотентним повтором, резервний канал JSONP і завеликий для нього запис, PWA-старт без мережі, ТО з
+ * екрана лінії, анулювання в журналі, вибір людини без звʼязку, PIN не зберігається й сам не повторюється);
+ * у кожному — жодних помилок у консолі браузера. Без браузера: захист службових адрес
+ * емулятора (лише цей компʼютер, без CORS, команди — лише POST JSON) і режим «мережі немає».
+ * Server.gs у цій гілці — ще 1.1: вхід (login) через нього працює, але прав керівника за токеном він не дає,
+ * тож особистий вхід до «Керівництва» перевіряється в демо-режимі, а на dev-server — аварійний PIN власника. */
 import { test, describe, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
@@ -30,10 +37,12 @@ else {
   try { browser = await pw.chromium.launch({ headless: true }); } catch (e) { skip = 'Chromium не запускається: ' + String(e.message).split('\n')[0]; }
 }
 
-/* середовище одного сценарію: сервер(и), контекст, сторінка, помилки консолі */
+/* середовище одного сценарію: сервер(и), контекст, сторінка, помилки консолі;
+   o.adminPin — свій аварійний PIN власника; o.storage(srv) — {ключ localStorage: рядок} до завантаження сторінки */
 async function scene(o = {}) {
-  const srv = await startDevServer({ port: 0, quiet: true, seed: !!o.seed, token: TOKEN, adminPin: PIN });
-  const ctx = await H.newContext(browser, { viewport: o.viewport, serviceWorkers: o.serviceWorkers, hasTouch: o.hasTouch, config: o.config ? o.config(srv) : null });
+  const srv = await startDevServer({ port: 0, quiet: true, seed: !!o.seed, token: TOKEN, adminPin: o.adminPin || PIN });
+  const ctx = await H.newContext(browser, { viewport: o.viewport, serviceWorkers: o.serviceWorkers, hasTouch: o.hasTouch,
+    config: o.config ? o.config(srv) : null, storage: o.storage ? o.storage(srv) : null });
   const page = await ctx.newPage();
   const errs = H.watch(page, { allow: o.allow });
   return {
@@ -60,6 +69,53 @@ const byId = (rows, id) => rows.filter((r) => r.ID === id);
 const afterDirectWrite = (page) => page.waitForTimeout(700);
 /* SHELL_FILES із sw.js */
 const shellFiles = () => [.../var SHELL_FILES = \[([\s\S]*?)\];/.exec(readFileSync(at('sw.js'), 'utf8'))[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
+
+/* ---------- довідник персоналу: вхід за PIN, позначка довіри в записах ---------- */
+/* запис журналу із сервера (дія history, останні дві доби) → [auth, staff_id, …поля] або null */
+const recOf = (page, kind, id, fields = []) => page.evaluate(async ([kind, id, fields]) => {
+  const r = await Api.call('history', { from: UI.fmt.dayKey(new Date(Date.now() - 86400000)), types: [kind], include_void: true, limit: 5000 });
+  const x = ((r && r[kind]) || []).find((e) => e.id === id);
+  return x ? [x.auth, x.staff_id].concat(fields.map((f) => x[f])) : null;
+}, [kind, id, fields]);
+/* оператор у верхній панелі: рівень підтвердження особи, підпис, замок (PIN) чи крапка-попередження */
+const chipOf = (page) => page.$eval('#tbOp', (e) => ({ level: e.getAttribute('data-level'), text: (e.querySelector('.lbl') || e).textContent.trim(),
+  lock: !!e.querySelector('.tb-op-lock'), dot: !!e.querySelector('.tb-op-dot') }));
+const toastsOf = (page) => page.$$eval('#toasts .t', (els) => els.map((e) => ({ tone: (/toast-(\w+)/.exec(e.className) || [])[1],
+  text: (e.querySelector('.t-msg') || e).textContent.trim(), action: e.querySelector('button') ? e.querySelector('button').textContent.trim() : '' })));
+const waitToast = async (page, re, timeout = 15000) => {
+  await page.waitForFunction((src) => [...document.querySelectorAll('#toasts .t .t-msg')].some((e) => new RegExp(src).test(e.textContent)), re.source, { timeout });
+  return (await toastsOf(page)).find((t) => re.test(t.text));
+};
+/* пари «назва — значення» з картки запису (dl.kv) */
+const kvOf = (page, root = '.modal') => page.$$eval(root + ' dl.kv dt', (dts) => Object.fromEntries(dts.map((dt) => [dt.textContent.trim(), dt.nextElementSibling.textContent.replace(/\s+/g, ' ').trim()])));
+const stopLine = async (page, id, reason = 'Перерва') => {
+  await page.click('[data-act=stop]');
+  await page.waitForSelector('.op-reasons');
+  await page.click(`.op-reasons .chip[data-value="${reason}"]`);
+  await page.click('.modal-foot .btn.primary');
+  return H.waitState(page, id, 'stop', { settled: true });
+};
+const resumeLine = async (page, id) => {
+  await page.click('[data-act=resume]');
+  const s = await H.waitState(page, id, 'run', { settled: true });
+  await afterDirectWrite(page);
+  return s;
+};
+const requestsOf = async (srv) => (await (await fetch(srv.url + '__requests')).json()).requests;
+/* вікно вміщається в екран: без горизонтальної прокрутки всередині й без елементів за його межами → [] або порушення */
+const modalOverflow = (page, sel) => page.evaluate((sel) => {
+  const m = document.querySelector(sel), w = document.documentElement.clientWidth, out = [];
+  if (!m) return ['немає ' + sel];
+  const r = m.getBoundingClientRect();
+  if (r.left < -1 || r.right > w + 1) out.push('вікно: ' + Math.round(r.left) + '…' + Math.round(r.right) + ' з ' + w);
+  for (const e of [m, ...m.querySelectorAll('.modal-body, .modal-foot')]) if (e.scrollWidth > e.clientWidth + 1) out.push('прокрутка: ' + e.className + ' ' + e.scrollWidth + ' > ' + e.clientWidth);
+  for (const e of m.querySelectorAll('*')) {
+    const b = e.getBoundingClientRect(), cs = getComputedStyle(e);
+    if (b.width <= 1 || cs.position === 'absolute' || cs.position === 'fixed') continue;
+    if (b.right > r.right + 1 || b.left < r.left - 1) { out.push(e.tagName.toLowerCase() + '.' + String(e.getAttribute('class') || '').trim().split(/\s+/).join('.') + ' → ' + Math.round(b.left) + '…' + Math.round(b.right)); if (out.length > 5) break; }
+  }
+  return out;
+}, sel);
 
 /* HTTP-запит із довільними заголовками (Host, Origin, Sec-Fetch-Site) → {status, headers, text, json} | {error} */
 function raw(url, o = {}) {
@@ -284,6 +340,8 @@ if (skip) {
       await page.waitForSelector('.op-status.st-off');
       await page.click('[data-act=start]');
       await page.waitForSelector('.modal-operator');
+      // лінія 2: закріплені за нею (S2, S4) і люди без обмеження ліній; у S2 PIN немає — клавіатура не зʼявляється
+      assert.deepEqual((await H.pickItems(page)).map((i) => i.id + (i.pin ? '*' : '')), ['S2', 'S4', 'S5', 'S6', 'S7*']);
       await page.click('.modal-operator [data-staff="S2"]');
       await page.waitForSelector('.op-ck');
       assert.match(await page.evaluate(() => location.hash), /^#\/line\/L2\/check\/start/);
@@ -336,6 +394,8 @@ if (skip) {
       });
       const txt = recs.map((r) => r.text).join('\n');
       for (const re of [/Чек-лист запуску/, /Чек-лист завершення/, /Працює/, /Простій/, /Перерва/, /Не працює/, /12[\s  ]?400/]) assert.match(txt, re);
+      // записи зміни — від людини зі списку, що ввійшла без PIN (його в неї немає): біля них позначка «без PIN»
+      assert.equal((await page.textContent('.op-hgroup .op-rec[data-rec=check] .auth-badge[data-auth="none"]')).trim(), 'без PIN');
       // відповіді чек-листа запуску: число поза нормою з приміткою
       const startRec = await page.$$('.op-rec[data-rec=check]');
       let found = false;
@@ -370,16 +430,16 @@ if (skip) {
       assert.equal(r.state, 'stop');
     }));
 
-    test('керівник: PIN → огляд і матриця чек-листів → річний графік → нова лінія, агрегат, пункт, регламент', T, () => run({}, async ({ page, srv }) => {
+    test('керівник: особистий вхід → огляд і матриця чек-листів → річний графік → нова лінія, агрегат, пункт, регламент', T, () => run({}, async ({ page, srv }) => {
       await H.setupDemo(page, srv.url);
       await page.goto(srv.url + '#/m');
-      await H.enterPin(page, '1234');
+      await H.managerLogin(page, 'S7', '1234');
       await page.waitForFunction(() => location.hash.indexOf('#/m/overview') === 0);
       await page.waitForSelector('.m-kpi .m-kpi-v');
       await page.waitForSelector('table.m-mx tbody tr');
       const kpis = await page.$$eval('.m-kpi', (els) => els.map((e) => e.textContent.replace(/\s+/g, ' ').trim()));
-      assert.ok(kpis.length >= 6, 'KPI: ' + kpis.length);
-      for (const re of [/Прострочено ТО/, /Скоро ТО/]) assert.ok(kpis.some((k) => re.test(k)), 'KPI ' + re);
+      assert.equal(kpis.length, 7, 'KPI: ' + kpis.length);
+      for (const re of [/Прострочено ТО/, /Скоро ТО/, /Записи без підтвердження особи/]) assert.ok(kpis.some((k) => re.test(k)), 'KPI ' + re);
       const mx = await page.$$eval('table.m-mx tbody tr', (rows) => rows.map((r) => ({ name: r.querySelector('th').textContent.trim(), cells: r.querySelectorAll('td').length })));
       assert.equal(mx.length, 3);
       assert.ok(mx.every((r) => r.cells >= 14), 'дні матриці: ' + JSON.stringify(mx));
@@ -508,7 +568,7 @@ if (skip) {
       await page.touchscreen.tap(x, y);
       await page.waitForSelector('.modal-operator');
       await page.waitForTimeout(150);
-      // під пальцем — кнопка вікна (людина, «Інша людина» чи «Скасувати»): без захисту дотик натиснув би її
+      // під пальцем — кнопка вікна (людина чи «Скасувати»): без захисту дотик натиснув би її
       const under = await page.evaluate(([x, y]) => {
         const e = document.elementFromPoint(x, y), b = e && e.closest('.modal-operator button');
         return b ? b.textContent.replace(/\s+/g, ' ').trim() : (e ? e.tagName + '.' + e.className : null);
@@ -559,6 +619,674 @@ if (skip) {
     }));
   });
 
+  describe('довідник персоналу, демо-режим: вхід за особистим PIN і позначка довіри в записах', () => {
+    test('оператор: лише зі списку персоналу → свій PIN (невірний / вірний) → замок і позначки в записах; токен перестав діяти → підтвердити PIN; без PIN — «без PIN»; пауза після невдалих спроб', T, () => run({
+      config: () => H.localConfig()
+    }, async ({ page, srv }) => {
+      await page.goto(srv.url + '#/line/L1');
+      await page.waitForSelector('.op-status.st-run', { timeout: 30000 });
+      assert.deepEqual(await chipOf(page), { level: '', text: 'Хто на зміні?', lock: false, dot: false });
+
+      // вікно вибору: лише люди зі списку персоналу — без полів для введення й без «Іншої людини»
+      await page.click('#tbOp');
+      await page.waitForSelector('.modal-operator');
+      assert.equal(await page.$$eval('.modal-operator input, .modal-operator textarea, .modal-operator select', (e) => e.length), 0, 'вільного введення немає');
+      assert.doesNotMatch(await page.textContent('.modal-operator'), /Інша людина/i);
+      // лінія 1: спершу закріплені за нею (S1 — із PIN, S4), далі люди без обмеження ліній; закріплених за іншими лініями (S2, S3) немає
+      assert.deepEqual((await H.pickItems(page)).map((i) => i.id + (i.pin ? '*' : '')), ['S1*', 'S4', 'S5', 'S6', 'S7*']);
+      assert.deepEqual(await page.$$eval('.modal-operator .op-grid[data-group="own"] [data-staff]', (els) => els.map((e) => e.getAttribute('data-staff'))), ['S1', 'S4']);
+
+      // PIN перевіряє сервер: невірний — відмова в клавіатурі; обійти PIN на планшеті не можна — підказка каже, до кого звернутися
+      await page.click('.modal-operator [data-staff="S1"]');
+      await page.waitForSelector('.modal-keypad[data-kp="operator"]');
+      assert.match(await page.textContent('.modal-keypad .kp-hint'), /Не пам.ятаєте PIN\? Зверніться до майстра зміни або керівника/);
+      assert.equal(await H.pinError(page, '9999'), 'Невірний PIN');
+      assert.equal(await page.evaluate(() => App.operator()), null, 'невірний PIN нікого не впускає');
+      await H.enterPin(page, '1111');
+      await page.waitForSelector('.modal-operator', { state: 'detached' });
+      let op = await H.waitLevel(page, 'pin');
+      assert.deepEqual([op.staff_id, op.name, op.short_name, op.level], ['S1', 'Олена Коваленко', 'Коваленко О.', 'pin']);
+      assert.match(op.token, /^t1\|S1\|\d+\|\d+\|pin\|[0-9a-f]{40}$/, 'токен входу видав сервер');
+      const left = (Date.parse(op.exp) - Date.now()) / 3600e3;
+      assert.ok(left > 13.9 && left < 14.1, 'вхід діє operator_session_hours (14 год): ' + op.exp);
+      assert.deepEqual(Object.keys(op).sort(), ['exp', 'level', 'name', 'position', 'short_name', 'since', 'staff_id', 'token'], 'у сеансі немає PIN');
+      assert.deepEqual(await chipOf(page), { level: 'pin', text: 'Коваленко О.', lock: true, dot: false });
+      const since = op.since;
+      const today = () => page.$$eval('.op-today .op-rec:not(.is-pending)', (els) => els.map((e) => {
+        const a = e.querySelector('[data-auth]');
+        return { text: e.textContent.replace(/\s+/g, ' ').trim(), auth: a ? a.getAttribute('data-auth') : '', badge: a ? a.textContent.trim() : '' };
+      }));
+      const newest = async (auth) => {
+        await page.waitForFunction((a) => { const e = document.querySelector('.op-today .op-rec:not(.is-pending) [data-auth]'); return !!e && e.getAttribute('data-auth') === a; }, auth, { timeout: 15000 });
+        return (await today())[0];
+      };
+
+      // запис із підтвердженим входом: сервер ставить «PIN», у «Сьогодні» — замок
+      let s = await stopLine(page, 'L1');
+      assert.deepEqual(await recOf(page, 'events', s.event_id), ['pin', 'S1']);
+      let rec = await newest('pin');
+      assert.match(rec.text, /Простій.*Перерва/);
+      assert.ok(await page.$('.op-today .op-rec:not(.is-pending) .auth-lock[data-auth="pin"]'), 'замок біля запису');
+
+      // сервер перестав приймати токен (минув строк, змінено секрет): запис усе одно прийнято — з позначкою,
+      // а планшет один раз пропонує ввести PIN; роботу це не зупиняє
+      await page.evaluate(() => { const o = Api.config().operator; Api.saveConfig({ operator: Object.assign({}, o, { token: o.token.slice(0, -1) + (o.token.slice(-1) === '0' ? '1' : '0') }) }); });
+      s = await resumeLine(page, 'L1');
+      assert.deepEqual(await recOf(page, 'events', s.event_id), ['unverified', 'S1']);
+      op = await H.waitLevel(page, 'unverified');
+      assert.equal(op.token, undefined, 'недійсний токен знято');
+      assert.deepEqual(await chipOf(page), { level: 'unverified', text: 'Коваленко О.', lock: false, dot: true });
+      let t = await waitToast(page, /Вхід на планшеті застарів — підтвердьте свій PIN/);
+      assert.deepEqual([t.tone, t.action], ['warn', 'Ввести PIN']);
+      rec = await newest('unverified');
+      assert.deepEqual([rec.badge, /Працює/.test(rec.text)], ['не підтверджено', true]);
+      await page.click('#toasts .t.toast-warn button');
+      await page.waitForSelector('.modal-keypad[data-kp="operator"]');
+      await H.enterPin(page, '1111');
+      await waitToast(page, /Особу підтверджено: Олена Коваленко/);
+      op = await H.waitLevel(page, 'pin');
+      assert.equal(op.since, since, 'зміна не переривалася');
+
+      // людина без PIN: клавіатури немає, рівень «без PIN»; у записах — позначка «без PIN»
+      await page.click('#tbOp');
+      await H.pickOperator(page, 'S4');
+      op = await H.waitLevel(page, 'none');
+      assert.match(op.token, /^t1\|S4\|\d+\|\d+\|none\|[0-9a-f]{40}$/);
+      assert.deepEqual(await chipOf(page), { level: 'none', text: 'Ткаченко С.', lock: false, dot: false });
+      s = await stopLine(page, 'L1', 'Очікування');
+      assert.deepEqual(await recOf(page, 'events', s.event_id), ['none', 'S4']);
+      rec = await newest('none');
+      assert.deepEqual([rec.badge, /Простій.*Очікування/.test(rec.text)], ['без PIN', true]);
+
+      // пʼять різних невірних PIN → пауза: далі не пускає навіть правильний; на зміні лишається попередня людина
+      await page.click('#tbOp');
+      await page.waitForSelector('.modal-operator');
+      await page.click('.modal-operator [data-staff="S1"]');
+      await page.waitForSelector('.modal-keypad[data-kp="operator"]');
+      for (const p of ['0001', '0002', '0003', '0004', '0005']) assert.equal(await H.pinError(page, p), 'Невірний PIN', p);
+      assert.equal(await H.pinError(page, '1111'), 'Забагато спроб, зачекайте кілька хвилин');
+      assert.equal((await page.evaluate(() => App.operator())).staff_id, 'S4');
+      await page.click('.modal-keypad .modal-foot .btn.ghost');
+      await page.waitForSelector('.modal-keypad', { state: 'detached' });
+      assert.ok(await page.$('.modal-operator'), 'вікно вибору лишилося — можна вибрати іншу людину');
+      await page.keyboard.press('Escape');
+      await page.waitForSelector('.modal-operator', { state: 'detached' });
+
+      // PIN не зберігається: ні в налаштуваннях пристрою, ні в черзі, ні в кеші даних
+      assert.deepEqual(await H.storagePinProps(page, { skip: [H.DEMO_DB] }), [], 'властивості pin у сховищах планшета');
+      const cfg = JSON.parse((await H.storageDump(page)).local.fl_lines_v1);
+      assert.deepEqual(Object.keys(cfg.operator).sort(), ['exp', 'level', 'name', 'position', 'short_name', 'since', 'staff_id', 'token']);
+      assert.equal(await page.evaluate(() => Api.queue().length + Api.rejected().length), 0);
+    }));
+
+    test('керівництво: із сеансу оператора (навіть із PIN і правами керівника) PIN усе одно питають → особистий вхід → вихід → роль забрано → аварійний вхід PIN власника', T, () => run({
+      config: () => H.localConfig()
+    }, async ({ page, srv }) => {
+      const hash = () => page.evaluate(() => location.hash);
+      const isAdmin = () => page.evaluate(() => Api.isAdmin());
+      await page.goto(srv.url + '#/');
+      await page.waitForSelector('.ltile', { timeout: 30000 });
+      // Марина Кравченко (керівник, PIN 1234) стає на зміну як оператор планшета — вхід із PIN
+      await page.click('#tbOp');
+      await H.pickOperator(page, 'S7', '1234');
+      const op = await H.waitLevel(page, 'pin');
+      assert.equal(op.staff_id, 'S7');
+      assert.equal(await page.evaluate(() => App.staff('S7').can_admin), true, 'людина має право на «Керівництво»');
+      assert.equal(await isAdmin(), false, 'вхід оператора — ще не вхід керівника');
+
+      // планшет спільний: «Керівництво» з сеансу оператора саме не відкривається — PIN питають
+      await page.goto(srv.url + '#/m');
+      await page.waitForSelector('.modal-admin');
+      assert.equal((await page.textContent('.modal-admin .modal-head h2')).trim(), 'Вхід для керівництва');
+      assert.equal(await page.$('.m-kpi'), null, 'огляд не показано');
+      assert.equal(await isAdmin(), false);
+      // у списку — лише люди з доступом до «Керівництва»; чинний оператор — перший і виділений, але PIN спитають і в нього
+      assert.deepEqual(await H.pickItems(page, '.modal-admin'), [{ id: 'S7', pin: true, on: true, off: false, name: 'Марина Кравченко' }]);
+      assert.match(await page.textContent('.modal-admin [data-adm="emergency"]'), /Аварійний вхід \(PIN власника\)/);
+      await page.click('.modal-admin .modal-foot .btn.ghost');                 // «Скасувати» → головний екран
+      await page.waitForFunction(() => location.hash === '#/');
+      assert.equal(await isAdmin(), false);
+
+      // особистий вхід: людина зі списку + її PIN (перевіряє сервер)
+      await page.goto(srv.url + '#/m');
+      await page.waitForSelector('.modal-admin');
+      await page.click('.modal-admin [data-staff="S7"]');
+      await page.waitForSelector('.modal-keypad[data-kp="manager"]');
+      assert.equal(await H.pinError(page, '4321'), 'Невірний PIN');
+      assert.equal(await isAdmin(), false);
+      await H.enterPin(page, '1234');
+      await page.waitForSelector('.modal-admin', { state: 'detached' });
+      await page.waitForFunction(() => location.hash.indexOf('#/m/overview') === 0);
+      await page.waitForSelector('.m-kpi .m-kpi-v');
+      assert.deepEqual(await page.evaluate(() => { const a = Api.adminInfo(); return [a.kind, a.staff_id, a.name]; }), ['staff', 'S7', 'Марина Кравченко']);
+      // сеанс керівника — у sessionStorage цієї вкладки, окремо від сеансу оператора: {staff_id, name, token, exp}, без PIN
+      const adm = JSON.parse((await H.storageDump(page)).session.fl_lines_admin);
+      assert.deepEqual(Object.keys(adm).sort(), ['exp', 'name', 'staff_id', 'token']);
+      assert.match(adm.token, /^t1\|S7\|\d+\|\d+\|pin\|[0-9a-f]{40}$/);
+      assert.deepEqual(await H.storagePinProps(page, { skip: [H.DEMO_DB] }), [], 'властивості pin у сховищах планшета');
+
+      // вхід керівника не змінює, хто на зміні, і навпаки
+      assert.equal((await page.evaluate(() => App.operator())).staff_id, 'S7');
+      await page.click('#tbOp');
+      await H.pickOperator(page, 'S4');
+      await H.waitLevel(page, 'none');
+      assert.deepEqual(await page.evaluate(() => [Api.adminInfo().staff_id, App.operator().staff_id]), ['S7', 'S4']);
+
+      // вихід із режиму керівника: оператор лишається, «Керівництво» знову питає PIN
+      await page.click('.m-nav [data-m-logout]');
+      await page.waitForFunction(() => location.hash === '#/' && !Api.isAdmin());
+      assert.equal((await H.storageDump(page)).session.fl_lines_admin, undefined);
+      assert.equal((await page.evaluate(() => App.operator())).staff_id, 'S4');
+      await page.goto(srv.url + '#/m/overview');
+      await page.waitForSelector('.modal-admin [data-staff="S7"]');
+      assert.equal(await page.$('.modal-admin [data-staff="S4"]'), null, 'оператор без права на «Керівництво» у списку входу не зʼявляється');
+
+      // роль «Керівник» тим часом забрали на сервері (список на планшеті ще старий): PIN вірний, але прав сервер не дає
+      await page.evaluate(() => LocalBackend.handle({ action: 'save', admin: LocalBackend.ADMIN_PIN, table: 'staff', row: { id: 'S7', role: 'operator' } }));
+      await page.click('.modal-admin [data-staff="S7"]');
+      await page.waitForSelector('.modal-keypad[data-kp="manager"]');
+      assert.match(await H.pinError(page, '1234'), /У вас немає доступу до «Керівництва» — його дає роль «Керівник» у розділі «Персонал»/);
+      assert.equal(await isAdmin(), false);
+      await page.click('.modal-keypad .modal-foot .btn.ghost');
+      await page.waitForSelector('.modal-keypad', { state: 'detached' });
+
+      // аварійний вхід: PIN власника (у демо — 1234); до закриття вкладки він лишається в sessionStorage, як і раніше
+      await page.click('.modal-admin [data-adm="emergency"]');
+      await page.waitForSelector('.modal-keypad[data-kp="emergency"]');
+      assert.equal(await H.pinError(page, '0000'), 'Невірний PIN власника');
+      assert.equal(await isAdmin(), false);
+      await H.enterPin(page, '1234');
+      await page.waitForSelector('.modal-admin', { state: 'detached' });
+      await page.waitForSelector('.m-kpi .m-kpi-v');
+      assert.match(await hash(), /^#\/m\/overview/);
+      assert.deepEqual(await page.evaluate(() => Api.adminInfo()), { kind: 'pin' });
+      const st = await H.storageDump(page);
+      assert.equal(st.session.fl_lines_admin, '1234', 'аварійний PIN — у sessionStorage до закриття вкладки');
+      assert.deepEqual(await H.storagePinProps(page, { skip: [H.DEMO_DB] }), []);
+      assert.equal((await page.evaluate(() => App.operator())).staff_id, 'S4', 'оператор той самий');
+    }));
+
+    test('сеанс людини, якої немає в списку персоналу, завершується: запис «Інша людина» версії 1.1 — під час запуску; вимкнена людина — після оновлення даних', T, () => run({
+      config: () => H.localConfig({ operator: { name: 'Тимчасовий працівник', role: 'operator', since: new Date().toISOString() } })
+    }, async ({ page, srv }) => {
+      await page.goto(srv.url + '#/line/L3');
+      await page.waitForSelector('.op-status.st-stop', { timeout: 30000 });
+      // сеанс без людини зі списку (вільний текст версії 1.1) більше не діє
+      await page.waitForFunction(() => App.operator() === null);
+      let t = await waitToast(page, /немає в списку персоналу/);
+      assert.equal(t.text, 'Тимчасовий працівник — немає в списку персоналу з доступом до ліній. Зміну на планшеті завершено.');
+      assert.equal(await page.evaluate(() => Api.config().operator), null);
+      assert.equal((await chipOf(page)).text, 'Хто на зміні?');
+
+      // запис без людини зі списку неможливий: «Відновити» спершу питає, хто працює
+      await page.click('[data-act=resume]');
+      await H.pickOperator(page, 'S3');
+      let s = await H.waitState(page, 'L3', 'run', { settled: true });
+      assert.deepEqual(await recOf(page, 'events', s.event_id, ['operator']), ['none', 'S3', 'Наталія Бондар']);
+      await afterDirectWrite(page);
+
+      // людину вимкнули в «Персоналі» (керівник, з іншого пристрою) → після оновлення даних зміна на планшеті завершується
+      await page.evaluate(() => LocalBackend.handle({ action: 'save', admin: LocalBackend.ADMIN_PIN, table: 'staff', row: { id: 'S3', active: false } }));
+      await page.evaluate(() => App.refresh());
+      await page.waitForFunction(() => App.operator() === null);
+      t = await waitToast(page, /Наталія Бондар — немає в списку персоналу/);
+      assert.equal(t.tone, 'warn');
+      assert.equal((await chipOf(page)).level, '');
+      // записи, зроблені до цього, лишаються; наступний запис — знову через вибір людини, вимкненої в списку немає
+      assert.deepEqual(await recOf(page, 'events', s.event_id), ['none', 'S3']);
+      await page.click('[data-act=stop]');
+      await page.waitForSelector('.modal-operator');
+      const ids = (await H.pickItems(page)).map((i) => i.id);
+      assert.ok(!ids.includes('S3') && ids.includes('S5'), 'у списку: ' + ids.join(', '));
+    }));
+
+    test('запис роботи: «Виконавець» — лише зі списку персоналу (типово той, хто на зміні); у картці роботи — хто записав і як підтверджено особу', T, () => run({
+      config: () => H.localConfig({ operator: H.operatorFor('S4', 'Сергій Ткаченко') })
+    }, async ({ page, srv }) => {
+      await page.goto(srv.url + '#/line/L1');
+      await page.waitForSelector('.op-status.st-run', { timeout: 30000 });
+      // сеанс версії 1.1 (без токена й рівня): PIN у людини немає — застосунок сам входить ще раз, нічого не питаючи
+      const op = await H.waitLevel(page, 'none');
+      assert.match(op.token, /^t1\|S4\|/);
+      assert.equal((await toastsOf(page)).filter((x) => x.action).length, 0, 'без запитів до людини');
+
+      await page.click('[data-act=work]');
+      await page.waitForSelector('.op-wf select[name="performer_id"]');
+      const perf = await page.$eval('.op-wf select[name="performer_id"]', (e) => ({ value: e.value, options: [...e.options].map((o) => o.value + ':' + o.textContent.trim()) }));
+      assert.equal(perf.value, 'S4', 'типово — той, хто на зміні');
+      assert.deepEqual(perf.options, [':Оберіть зі списку персоналу', 'S1:Олена Коваленко', 'S2:Ігор Мельник', 'S3:Наталія Бондар', 'S4:Сергій Ткаченко',
+        'S5:Андрій Шевчук', 'S6:Віктор Олійник', 'S7:Марина Кравченко']);
+      assert.equal(await page.$$eval('.op-wf input[name="performer"]', (e) => e.length), 0, 'вільного поля для імені немає');
+      await page.click('.op-wf [data-chips="work_type"] [data-value="repair"]');
+      await page.fill('.op-wf input[name="title"]', 'Замінено ущільнювач клапана дозатора');
+      // без виконавця не зберігається
+      await page.selectOption('.op-wf select[name="performer_id"]', '');
+      await page.click('[data-wf-save]');
+      assert.equal((await page.textContent('.op-wf [data-field="performer_id"] .field-err')).trim(), 'Оберіть, хто виконав роботу');
+      await page.selectOption('.op-wf select[name="performer_id"]', 'S6');
+      await page.click('[data-wf-save]');
+      await page.waitForSelector('.op-status');
+      await H.waitQueueEmpty(page);
+
+      // сервер: виконавець — зі списку, записав — той, хто на зміні; особу підтверджено входом без PIN
+      const w = await page.evaluate(async () => {
+        const r = await Api.call('history', { from: UI.fmt.dayKey(new Date(Date.now() - 86400000)), types: ['works'], line_id: 'L1', limit: 5000 });
+        const x = r.works.find((e) => e.title === 'Замінено ущільнювач клапана дозатора');
+        return x && [x.performer, x.performer_id, x.staff_id, x.auth];
+      });
+      assert.deepEqual(w, ['Віктор Олійник', 'S6', 'S4', 'none']);
+      // «Сьогодні»: позначка біля запису; картка роботи: виконавець, хто записав, підтвердження особи
+      const rec = '.op-today .op-rec.k-work:has-text("Замінено ущільнювач")';
+      await page.waitForSelector(rec);
+      assert.equal((await page.textContent(rec + ' .auth-badge[data-auth="none"]')).trim(), 'без PIN');
+      await page.click(rec);
+      await page.waitForSelector('.modal dl.kv');
+      const kv = await kvOf(page);
+      assert.deepEqual([kv['Виконавець'], kv['Записав'], kv['Підтвердження особи']], ['Віктор Олійник', 'Сергій Ткаченко', 'Без PIN']);
+    }));
+
+    test('огляд: «Записи без підтвердження особи» → журнал «Лише слабкі» → усі записи; керівник позначає ТО виконаним і анулює запис під своїм іменем', T, () => run({
+      config: () => H.localConfig()
+    }, async ({ page, srv }) => {
+      const KPI = 'a.m-kpi[href^="#/m/journal?period=7&auth=weak"]';
+      const auths = () => page.$$eval('.m-jtbl tr[data-open]', (rows) => rows.map((r) => { const b = r.querySelector('td.m-ja [data-auth]'); return b ? b.getAttribute('data-auth') : ''; }));
+      await page.goto(srv.url + '#/m');
+      await H.managerLogin(page, 'S7', '1234');
+      await page.waitForFunction((sel) => /^\d+\+?$/.test(((document.querySelector(sel + ' .m-kpi-v') || {}).textContent || '').trim()), KPI, { timeout: 20000 });
+      const kpis = await page.$$eval('.m-kpi', (els) => els.map((e) => e.querySelector('.m-kpi-l').textContent.replace(/\s+/g, ' ').trim()));
+      assert.equal(kpis.length, 7, kpis.join(' | '));
+      const kpi = await page.$eval(KPI, (e) => ({ label: e.querySelector('.m-kpi-l').textContent.trim(), value: e.querySelector('.m-kpi-v').textContent.trim(),
+        sub: (e.querySelector('.m-kpi-s') || { textContent: '' }).textContent.trim() }));
+      assert.equal(kpi.label, 'Записи без підтвердження особи · 7 дн.');
+      const n = parseInt(kpi.value, 10);
+      assert.ok(n > 0 && !/\+/.test(kpi.value), 'у демо-даних є записи, зроблені без звʼязку: ' + kpi.value);
+      assert.match(kpi.sub, /^офлайн \d+$/);
+
+      // плитка → журнал за 7 днів із фільтром «Лише слабкі»: стільки ж записів, усі — з позначкою
+      await page.click(KPI);
+      await page.waitForFunction(() => /^#\/m\/journal\?/.test(location.hash));
+      await page.waitForSelector('.m-jtbl tr[data-open]', { timeout: 20000 });
+      assert.match(await page.evaluate(() => location.hash), /auth=weak/);
+      assert.equal(await page.$eval('select[name="f_auth"]', (e) => e.value), 'weak');
+      assert.deepEqual(await page.$$eval('select[name="f_auth"] option', (o) => o.map((x) => x.value + ':' + x.textContent.trim())), [':Усі записи', 'weak:Лише слабкі']);
+      assert.match(await page.textContent('[data-auth-hint]'), /особу автора не підтверджено/);
+      assert.ok((await page.$$eval('.m-jtbl thead th', (t) => t.map((x) => x.textContent.trim()))).includes('Підтвердження особи'), 'колонка «Підтвердження особи»');
+      const weak = await auths();
+      assert.equal(weak.length, n, 'у журналі — стільки ж записів, скільки на плитці');
+      assert.deepEqual([...new Set(weak)], ['offline'], 'лише слабкі');
+      assert.equal((await page.textContent('.m-jtbl tr[data-open] td.m-ja .auth-badge')).trim(), 'офлайн');
+      // картка запису: повна назва позначки
+      await page.click('.m-jtbl tr[data-open]');
+      await page.waitForSelector('.modal dl.kv');
+      assert.equal((await kvOf(page))['Підтвердження особи'], 'Офлайн, PIN не перевірено');
+      await page.keyboard.press('Escape');
+      await page.waitForSelector('.modal', { state: 'detached' });
+
+      // «Усі записи»: фільтр знято — у журналі є й записи з підтвердженим входом (замок) та без PIN
+      await page.selectOption('select[name="f_auth"]', '');
+      await page.waitForFunction((n) => document.querySelectorAll('.m-jtbl tr[data-open]').length > n, n, { timeout: 20000 });
+      const all = await auths();
+      assert.ok(all.includes('pin') && all.includes('none') && all.includes('offline'), 'позначки в журналі: ' + [...new Set(all)].join(', '));
+      assert.equal(await page.$('[data-auth-hint]'), null);
+      assert.ok(await page.$('.m-jtbl td.m-ja .auth-lock[data-auth="pin"]'), 'замок біля записів із PIN');
+
+      // ТО «Позначити виконаним» у «Керівництві»: виконавець — зі списку персоналу; записує керівник під своїм іменем
+      await page.goto(srv.url + '#/m/maint');
+      await page.waitForSelector('[data-due-done]', { timeout: 20000 });
+      const ruleId = await page.$eval('[data-due-done]', (e) => e.getAttribute('data-due-done'));
+      await page.click(`[data-due-done="${ruleId}"]`);
+      await page.waitForSelector('.op-wf-modal select[name="performer_id"]');
+      assert.equal(await page.$eval('.op-wf-modal select[name="performer_id"]', (e) => e.value), '', 'на цьому пристрої нікого на зміні — виконавця треба вибрати');
+      await page.click('.op-wf-modal .modal-foot .btn.primary');
+      assert.equal((await page.textContent('.op-wf-modal [data-field="performer_id"] .field-err')).trim(), 'Оберіть, хто виконав роботу');
+      await page.selectOption('.op-wf-modal select[name="performer_id"]', 'S6');
+      await page.click('.op-wf-modal .modal-foot .btn.primary');
+      await page.waitForSelector('.op-wf-modal', { state: 'detached' });
+      await H.waitQueueEmpty(page);
+      const w = await page.evaluate(async (ruleId) => {
+        const r = await Api.call('history', { from: UI.fmt.dayKey(new Date(Date.now() - 86400000)), types: ['works'], limit: 5000 });
+        const x = r.works.filter((e) => e.rule_id === ruleId).sort((a, b) => new Date(b.ts) - new Date(a.ts))[0];
+        return x && [x.id, x.performer, x.performer_id, x.staff_id, x.auth];
+      }, ruleId);
+      assert.deepEqual(w.slice(1), ['Віктор Олійник', 'S6', 'S7', 'pin'], 'записав керівник (особистий вхід із PIN)');
+
+      // журнал: робота — із замком і з тим, хто записав; анулювання — під іменем керівника
+      await page.goto(srv.url + '#/m/journal?period=today&types=works');
+      await page.waitForSelector('.m-jtbl tr[data-open]', { timeout: 20000 });
+      const idx = await page.$$eval('.m-jtbl tr[data-open]', (rows) => { const r = rows.find((x) => /Віктор Олійник/.test(x.textContent) && /записав: Марина Кравченко/.test(x.textContent)); return r ? r.getAttribute('data-open') : null; });
+      assert.ok(idx !== null, 'у журналі є робота з позначкою «записав: Марина Кравченко»');
+      assert.ok(await page.$(`.m-jtbl tr[data-open="${idx}"] td.m-ja .auth-lock[data-auth="pin"]`));
+      await page.click(`.m-jtbl tr[data-open="${idx}"]`);
+      await page.waitForSelector('.modal .m-danger-t');
+      const kv = await kvOf(page);
+      assert.deepEqual([kv['Виконавець'], kv['Записав'], kv['Підтвердження особи']], ['Віктор Олійник', 'Марина Кравченко', 'підтверджено PIN']);
+      await page.click('.modal .m-danger-t');
+      await page.waitForSelector('textarea[name=void_note]');
+      await page.fill('textarea[name=void_note]', 'Помилковий запис (e2e)');
+      await page.click('.modal-overlay:last-child .modal-foot .btn.danger');
+      await page.waitForSelector('.modal', { state: 'detached', timeout: 15000 });
+      await page.waitForSelector('.m-jtbl tr.is-void', { timeout: 15000 });
+      assert.deepEqual(await recOf(page, 'works', w[0], ['void', 'void_by']), ['pin', 'S7', true, 'Марина Кравченко']);
+      assert.match(await page.textContent('.m-jtbl tr.is-void'), /Марина Кравченко/);
+      await page.click('.m-jtbl tr.is-void');
+      await page.waitForSelector('.modal .m-voidbox');
+      assert.match((await page.textContent('.modal .m-voidbox')).replace(/\s+/g, ' '), /Помилковий запис \(e2e\).*Хто анулював: Марина Кравченко/);
+    }));
+
+    test('персонал (ведуть вручну): коротке імʼя, посада, підрозділ, PIN → нова людина входить у «Керівництво» зі своїм PIN; налаштування «Персонал і вхід»', T, () => run({
+      config: () => H.localConfig()
+    }, async ({ page, srv }) => {
+      const NEW_PIN = '60718293';
+      const ok = () => page.click('.m-formm .modal-foot .btn.primary');
+      const closed = () => page.waitForSelector('.m-formm', { state: 'detached', timeout: 15000 });
+      await page.goto(srv.url + '#/m/staff');
+      await H.managerLogin(page, 'S7', '1234');
+      await page.waitForSelector('.m-staff tr[data-open]');
+      assert.equal(await page.$('[data-staff-ref]'), null, 'довідник не підключено — банера немає');
+      assert.equal(await page.$('.m-staff-ref'), null);
+      assert.deepEqual(await page.$$eval('.m-staff thead th', (t) => t.map((x) => x.textContent.trim())), ['ПІБ', 'Посада', 'Роль в обліку', 'Лінії', 'Email', 'PIN']);
+      assert.match((await page.textContent('.m-staff tr[data-open="S1"]')).replace(/\s+/g, ' '), /Олена Коваленко.*Коваленко О\..*Оператор лінії фасування.*Цех фасування соусів/);
+
+      // нова людина: ПІБ коротко, посада, підрозділ, роль «Керівник», PIN (4–8 цифр)
+      await page.click('[data-m="add-staff"]');
+      await page.waitForSelector('.m-formm');
+      await page.fill('.m-formm input[name=name]', 'Вікторія Гончаренко');
+      await page.fill('.m-formm input[name=short_name]', 'Гончаренко В.');
+      await page.selectOption('.m-formm select[name=role]', 'manager');
+      await page.fill('.m-formm input[name=position]', 'Майстер зміни');
+      await page.fill('.m-formm input[name=department]', 'Цех фасування соусів');
+      await page.fill('.m-formm input[name=pin]', '12ab');
+      await ok();
+      assert.match(await page.textContent('.m-formm [data-field="pin"] .field-err'), /від 4 до 8 цифр/);
+      await page.fill('.m-formm input[name=pin]', NEW_PIN);
+      await ok(); await closed();
+      const row = '.m-staff tr[data-open]:has-text("Вікторія Гончаренко")';
+      await page.waitForSelector(row);
+      const cells = await page.$$eval(row + ' td', (tds) => tds.map((t) => t.textContent.replace(/\s+/g, ' ').trim()));
+      assert.match(cells[0], /Вікторія Гончаренко\s*Гончаренко В\./);
+      assert.match(cells[1], /Майстер зміни\s*Цех фасування соусів/);
+      assert.match(cells[2], /Керівник\s*доступ до «Керівництва»/);
+      assert.ok(await page.$(row + ' [data-pin="1"]'), 'PIN: є');
+      const id = await page.$eval(row, (e) => e.getAttribute('data-open'));
+      // планшет: людина в списку — з коротким імʼям, посадою, підрозділом і правом на «Керівництво»
+      await page.waitForFunction((id) => !!App.staff(id), id);
+      assert.deepEqual(await page.evaluate((id) => { const s = App.staff(id); return [s.name, s.short_name, s.position, s.department, s.role, s.has_pin, s.can_use, s.can_admin]; }, id),
+        ['Вікторія Гончаренко', 'Гончаренко В.', 'Майстер зміни', 'Цех фасування соусів', 'manager', true, true, true]);
+
+      // наявна людина: підрозділ змінюється, PIN можна прибрати — як і раніше
+      await page.click('.m-staff tr[data-open="S1"]');
+      await page.waitForSelector('.m-formm');
+      assert.deepEqual(await page.evaluate(() => ['short_name', 'position', 'department'].map((n) => document.querySelector('.m-formm input[name=' + n + ']').value)),
+        ['Коваленко О.', 'Оператор лінії фасування', 'Цех фасування соусів']);
+      await page.fill('.m-formm input[name=department]', 'Цех №2');
+      await page.click('.m-formm [data-field="clear_pin"] label');
+      await ok(); await closed();
+      await page.waitForFunction(() => App.staff('S1').has_pin === false && App.staff('S1').department === 'Цех №2');
+      assert.ok(await page.$('.m-staff tr[data-open="S1"] [data-pin="0"]'), 'PIN: немає');
+
+      // вихід → нова людина входить у «Керівництво» під своїм іменем і зі своїм PIN
+      await page.click('.m-nav [data-m-logout]');
+      await page.waitForFunction(() => location.hash === '#/' && !Api.isAdmin());
+      await page.goto(srv.url + '#/m/settings');
+      await page.waitForSelector('.modal-admin');
+      assert.deepEqual((await H.pickItems(page, '.modal-admin')).map((i) => i.id).sort(), ['S7', id].sort());
+      await H.managerLogin(page, id, NEW_PIN);
+      await page.waitForSelector('.m-set-staff');
+      assert.deepEqual(await page.evaluate(() => { const a = Api.adminInfo(); return [a.kind, a.name]; }), ['staff', 'Вікторія Гончаренко']);
+      // її PIN ніде на планшеті не збережено; знає його лише «таблиця» демо-сервера (як аркуш «Персонал» у Google-таблиці)
+      await page.evaluate(() => LocalBackend.store.save());
+      assert.deepEqual(await H.storageHits(page, NEW_PIN), [H.DEMO_DB]);
+      assert.deepEqual(await H.storagePinProps(page, { skip: [H.DEMO_DB] }), []);
+
+      // налаштування «Персонал і вхід»: адреса довідника з кнопкою, назви аркушів, три списки ролей, PIN на планшеті, строк входу
+      const names = await page.$$eval('.m-set-staff [name]', (els) => els.map((e) => e.getAttribute('name')));
+      assert.deepEqual(names, ['s_staff_source', 's_staff_ref_employees', 's_staff_ref_positions', 's_roles_use', 's_roles_admin', 's_roles_notify', 's_pin_policy', 's_operator_session_hours']);
+      assert.match((await page.textContent('.m-set-staff .m-set-intro')).replace(/\s+/g, ' '), /Особистий вхід\..*Аварійний PIN власника \(у демо-режимі — 1234\)/);
+      assert.deepEqual(await page.evaluate(() => Object.fromEntries([...document.querySelectorAll('.m-set-staff [name]')].map((e) => [e.name, e.value]))),
+        { s_staff_source: '', s_staff_ref_employees: '_REF_Employees', s_staff_ref_positions: '_REF_Positions', s_roles_use: 'line.use mech.use mech.admin shift.master',
+          s_roles_admin: 'line.admin mech.admin admin', s_roles_notify: 'line.admin mech.admin', s_pin_policy: 'if_set', s_operator_session_hours: '14' });
+      assert.deepEqual(await page.$$eval('select[name="s_pin_policy"] option', (o) => o.map((x) => x.value + ':' + x.textContent.trim())),
+        ['if_set:Питати PIN, якщо він є', 'required:Без PIN не працює ніхто', 'off:Не питати PIN']);
+      assert.match(await page.textContent('[data-field="s_roles_use"] .field-hint'), /Ролі з довідника або ID посад через пробіл.*«-» — ніхто/);
+      assert.equal(await page.$eval('.m-src-st', (e) => e.getAttribute('data-src-state')), 'manual');
+      assert.ok(await page.$('[data-m="staff-connect"]'), 'кнопка «Перевірити й підключити»');
+
+      // зберігаються лише змінені значення; службові ключі (sheet_url, staff_synced_at, staff_sync_note) не надсилаються ніколи
+      await page.evaluate(() => {
+        window.__sent = [];
+        const orig = LocalBackend.handle;
+        LocalBackend.handle = (req) => { if (req && req.action === 'settings_save') window.__sent.push(JSON.parse(JSON.stringify(req.values))); return orig(req); };
+      });
+      await page.fill('input[name="s_roles_admin"]', 'Line Admin!');
+      await page.click('.m-set-act [data-m="save"]');
+      assert.match(await page.textContent('[data-field="s_roles_admin"] .field-err'), /не схоже на роль чи ID посади/);
+      assert.deepEqual(await page.evaluate(() => window.__sent), [], 'з помилкою у формі нічого не надсилається');
+      await page.fill('input[name="s_roles_admin"]', 'line.admin, admin');            // коми — теж роздільники
+      await page.fill('input[name="s_roles_notify"]', '-');                           // «-» — ніхто
+      await page.selectOption('select[name="s_pin_policy"]', 'off');
+      await page.fill('input[name="s_operator_session_hours"]', '10');
+      await page.click('.m-set-act [data-m="save"]');
+      await page.waitForFunction(() => App.state.settings.pin_policy === 'off' && App.state.settings.operator_session_hours === 10, null, { timeout: 15000 });
+      assert.deepEqual(await page.evaluate(() => window.__sent), [{ roles_admin: 'line.admin admin', roles_notify: '-', pin_policy: 'off', operator_session_hours: 10 }]);
+
+      // адреса довідника: перевірка формату; у демо-режимі підключати нікуди — сервер пояснює чому, режим не змінюється
+      await page.fill('input[name="s_staff_source"]', 'не адреса');
+      await page.click('[data-m="staff-connect"]');
+      assert.match(await page.textContent('[data-field="s_staff_source"] .field-err'), /посилання на Google-таблицю довідника або її ID/);
+      await page.fill('input[name="s_staff_source"]', H.REF_SOURCE);
+      await page.click('[data-m="staff-connect"]');
+      await page.waitForSelector('.m-src-res .m-sync[data-sync="err"]');
+      assert.match(await page.textContent('.m-src-res .m-sync[data-sync="err"]'), /у демо-режимі людей ведуть вручну/);
+      assert.equal(await page.$eval('.m-src-st', (e) => e.getAttribute('data-src-state')), 'manual');
+      assert.deepEqual((await page.evaluate(() => window.__sent)).at(-1), { staff_source: H.REF_SOURCE }, 'кнопка надсилає лише адресу довідника');
+      assert.equal(await page.evaluate(() => App.state.settings.staff_ref), false);
+      await page.fill('input[name="s_staff_source"]', '');
+      await page.click('.m-set-act [data-m="save"]');
+      await waitToast(page, /Змін немає/);
+
+      // «Не питати PIN»: на планшеті людина з PIN входить без клавіатури — рівень «без PIN»
+      await page.goto(srv.url + '#/line/L1');
+      await page.waitForSelector('.op-status');
+      await page.click('#tbOp');
+      await page.waitForSelector('.modal-operator');
+      assert.ok((await H.pickItems(page)).every((i) => !i.pin), 'PIN не питають ні в кого');
+      await H.pickOperator(page, 'S7');
+      const op = await H.waitLevel(page, 'none');
+      assert.match(op.token, /^t1\|S7\|\d+\|\d+\|none\|/);
+      assert.ok(Math.abs((Date.parse(op.exp) - Date.now()) / 3600e3 - 10) < 0.1, 'вхід діє 10 год: ' + op.exp);
+    }));
+
+    test('персонал із довідника: вибір за посадами і PIN із довідника → «Керівництво» за ролями → «Персонал» (змінюються лише «Лінії») → «Оновити зараз» → звільнена людина зникає зі зміни', T, () => run({
+      config: () => H.localConfig(), storage: () => H.referenceDemo({ lines: { E101: ['L1'] } }).storage
+    }, async ({ page, srv }) => {
+      await page.goto(srv.url + '#/');
+      await page.waitForSelector('.ltile', { timeout: 30000 });
+      assert.equal(await page.evaluate(() => App.state.settings.staff_ref), true, 'демо-дані — з підключеним довідником');
+
+      // планшет: лише активні люди з доступом до ліній (за ролями довідника), групами за посадою; PIN — у кого він є
+      await page.click('#tbOp');
+      await page.waitForSelector('.modal-operator');
+      assert.deepEqual(await page.$$eval('.modal-operator .section-title', (e) => e.map((x) => x.textContent.trim())),
+        ['Оператор лінії фасування', 'Майстер зміни', 'Слюсар-ремонтник', 'Головний механік']);
+      assert.deepEqual((await H.pickItems(page)).map((i) => i.id + (i.pin ? '*' : '')), ['E102', 'E109', 'E101*', 'E103*', 'E104*', 'E105']);
+      // PIN із довідника перевіряє сервер (у його таблиці — лише ключований хеш)
+      await page.click('.modal-operator [data-staff="E101"]');
+      await page.waitForSelector('.modal-keypad[data-kp="operator"]');
+      assert.match(await page.textContent('.modal-keypad .kp-hint'), /PIN записано в довіднику персоналу/);
+      assert.equal(await H.pinError(page, '11223344'), 'Невірний PIN');
+      await H.enterPin(page, H.REF_PINS.E101);
+      await page.waitForSelector('.modal-operator', { state: 'detached' });
+      let op = await H.waitLevel(page, 'pin');
+      assert.deepEqual([op.staff_id, op.short_name, op.position], ['E101', 'Тарасенко Д. О.', 'Оператор лінії фасування']);
+      assert.deepEqual(await chipOf(page), { level: 'pin', text: 'Тарасенко Д. О.', lock: true, dot: false });
+      // «Лінії» обмежують, на яких планшетах людина в списку: закріпленої за лінією 1 на лінії 2 немає, на лінії 1 — перша
+      const picker = async (line) => {
+        await page.goto(srv.url + '#/line/' + line);
+        await page.waitForSelector('.op-status');
+        await page.click('#tbOp');
+        await page.waitForSelector('.modal-operator');
+        const ids = (await H.pickItems(page)).map((i) => i.id);
+        await page.keyboard.press('Escape');
+        await page.waitForSelector('.modal-operator', { state: 'detached' });
+        return ids;
+      };
+      assert.deepEqual(await picker('L2'), ['E102', 'E109', 'E103', 'E104', 'E105']);
+      assert.deepEqual(await picker('L1'), ['E101', 'E102', 'E109', 'E103', 'E104', 'E105']);
+
+      // «Керівництво»: доступ — за ролями довідника; без PIN особистий вхід неможливий
+      await page.goto(srv.url + '#/m/staff');
+      await page.waitForSelector('.modal-admin');
+      assert.deepEqual((await H.pickItems(page, '.modal-admin')).map((i) => i.id + (i.pin ? '*' : '') + (i.off ? ' (без PIN)' : '')), ['E103*', 'E105 (без PIN)', 'E108*']);
+      await page.click('.modal-admin [data-staff="E105"]');
+      assert.match(await page.textContent('.modal-admin .modal-err'), /не задано PIN/);
+      assert.equal(await page.$('.modal-keypad'), null);
+      await H.managerLogin(page, 'E103', H.REF_PINS.E103);
+      await page.waitForSelector('[data-staff-ref]');
+
+      // «Персонал» у режимі довідника: звідки список і коли оновлено; людей не додають; таблиця — з довідника
+      assert.match(await page.textContent('[data-staff-ref]'), /Список береться з довідника персоналу/);
+      assert.match(await page.textContent('[data-staff-ref] [data-synced]'), /^· оновлено (?:\d{2}\.\d{2}(?:\.\d{4})? )?\d{2}:\d{2}$/);    // сьогодні — лише час
+      assert.match(await page.textContent('[data-m="staff-sync"]'), /Оновити зараз/);
+      assert.equal(await page.$('[data-m="add-staff"]'), null, 'людей додає лише довідник');
+      assert.deepEqual(await page.$$eval('.m-staff-ref thead th', (t) => t.map((x) => x.textContent.trim())), ['ПІБ', 'Посада', 'Ролі', 'Доступ', 'PIN', 'Лінії']);
+      const rows = () => page.$$eval('.m-staff-ref tr[data-open]', (trs) => trs.map((tr) => [tr.getAttribute('data-open'),
+        [...tr.querySelectorAll('[data-acc]')].map((e) => e.getAttribute('data-acc')).join('+'), tr.querySelector('[data-pin]').getAttribute('data-pin'),
+        (tr.querySelector('.m-roles') || { textContent: '' }).textContent.trim()].join(' | ')));
+      assert.deepEqual(await rows(), ['E102 | use | 0 | line.use', 'E109 | use | 0 | line.use', 'E101 | use | 1 | line.use', 'E103 | use+admin | 1 | line.admin line.use shift.master',
+        'E104 | use | 1 | mech.use', 'E105 | use+admin | 0 | mech.admin mech.use', 'E106 | none | 0 | ', 'E108 | admin | 1 | admin']);
+      assert.match((await page.textContent('.m-staff-ref tr[data-open="E103"]')).replace(/\s+/g, ' '), /Романюк Оксана Василівна.*Романюк О\. В\..*Майстер зміни.*Цех фасування/);
+
+      // рядок → змінюються лише «Лінії»; решта — з довідника, лише для читання
+      await page.click('.m-staff-ref tr[data-open="E102"]');
+      await page.waitForSelector('.m-formm');
+      assert.deepEqual(await page.$$eval('.m-formm input:not([type=hidden]), .m-formm select, .m-formm textarea', (els) => els.map((e) => e.name || e.type)), [], 'полів для введення немає');
+      assert.deepEqual(await page.$$eval('.m-formm [data-chips]', (e) => e.map((x) => x.getAttribute('data-chips'))), ['line_ids']);
+      const kv = await kvOf(page, '.m-formm');
+      assert.deepEqual([kv['Посада'], kv['Підрозділ'], kv['Ролі'], kv['PIN'], kv['Статус у довіднику']], ['Оператор лінії фасування', 'Цех фасування', 'line.use', 'немає', 'працює']);
+      await page.click('.m-formm [data-chips="line_ids"] [data-value="L2"]');
+      await page.click('.m-formm .modal-foot .btn.primary');
+      await page.waitForSelector('.m-formm', { state: 'detached', timeout: 15000 });
+      await waitToast(page, /Лінії збережено/);
+      await page.waitForFunction(() => { const s = App.staff('E102'); return !!s && s.line_ids.join() === 'L2'; });
+      const l2 = await page.evaluate(() => App.line('L2').name);
+      await page.waitForFunction((n) => document.querySelector('.m-staff-ref tr[data-open="E102"] .m-st-lines').textContent.includes(n), l2);
+
+      // «Оновити зараз»: у демо-режимі довідника немає — сервер пояснює
+      await page.click('[data-m="staff-sync"]');
+      await page.waitForSelector('.m-sync[data-sync="err"]');
+      assert.match(await page.textContent('.m-sync[data-sync="err"]'), /Довідник підключається на сервері \(у демо-режимі недоступно\)/);
+
+      // далі сторінка грає роль хоста (як Server.gs): читає «аркуші» довідника й передає їх ядру разом із запитом.
+      // У довіднику тим часом: E102 звільнено, E105 отримав PIN, зʼявилася E110; у E109 PIN досі з помилкою
+      await page.click('#tbOp');
+      await H.pickOperator(page, 'E102');                      // на зміні — людина, яку зараз звільнять у довіднику
+      await H.waitLevel(page, 'none');
+      await page.evaluate((ref) => {
+        const orig = LocalBackend.handle;
+        LocalBackend.handle = (req) => (req && req.action === 'staff_sync'
+          ? LocalBackend.init().then(() => LocalBackend.store.lock(() => LocalBackend.app.handle(Object.assign({}, req, { _ref: ref }), { admin: false, device: 'хост' })))
+          : orig(req));
+      }, H.refSheets((ref) => {
+        const E = ref.employees, col = (name) => E[0].indexOf(name), row = (id) => E.find((r) => r[0] === id);
+        row('E102')[col('Статус')] = 'Звільнений';
+        row('E105')[col('PIN')] = '27182818';
+        E.push(['E110', 'Мороз Артем Сергійович', 'Мороз А. С.', 'op_fill', 'Активний', '', '31415926', '', '']);
+      }));
+      await page.click('[data-m="staff-sync"]');
+      await page.waitForSelector('.m-sync[data-sync="ok"]', { timeout: 15000 });
+      const sum = (await page.textContent('.m-sync[data-sync="ok"]')).replace(/\s+/g, ' ');
+      assert.match(sum, /Список персоналу оновлено з довідника\. Активних працівників: 8 \(додано 1, змінено 1, вимкнено 1\)\. З PIN: 6\. Доступ до ліній: 6, до «Керівництва»: 3\./);
+      assert.match(sum, /Зауваження до довідника \(1\)/);
+      assert.match((await page.textContent('.m-sync-issues')).replace(/\s+/g, ' '), /Ковальчук Зоя Марківна E109 — PIN має бути з 4–8 цифр/);
+      await waitToast(page, /Список персоналу оновлено/);
+      await page.waitForSelector('.m-staff-ref tr[data-open="E110"]');
+      assert.equal(await page.$('.m-staff-ref tr[data-open="E102"]'), null, 'звільненої людини серед активних немає');
+      assert.ok(await page.$('.m-staff-ref tr[data-open="E105"] [data-pin="1"]'), 'PIN зʼявився');
+      await page.click('label.m-fl-chk');                      // «Показати вимкнені (1)»
+      await page.waitForSelector('.m-staff-ref tr[data-open="E102"]');
+      assert.match((await page.textContent('.m-staff-ref tr[data-open="E102"]')).replace(/\s+/g, ' '), /Гнатюк Павло Іванович не працює/);
+      // планшет: звільнена людина була на зміні — сеанс завершується
+      await page.waitForFunction(() => App.operator() === null, null, { timeout: 15000 });
+      await waitToast(page, /Гнатюк Павло Іванович — немає в списку персоналу/);
+
+      // хост не зміг прочитати довідник (немає доступу, аркуша …): причина — на екрані, діє попередній список
+      await page.evaluate(() => { LocalBackend.app.staffSyncFailed('Немає доступу до таблиці довідника'); Manager.refreshCache(); });
+      await page.goto(srv.url + '#/m/overview');
+      await page.waitForSelector('.m-kpi');
+      await page.goto(srv.url + '#/m/staff');
+      await page.waitForSelector('.m-sync[data-sync="failed"]');
+      assert.match((await page.textContent('.m-sync[data-sync="failed"]')).replace(/\s+/g, ' '), /Останнє оновлення не вдалося\. Не оновлено .*: Немає доступу до таблиці довідника\. Діє список, отриманий раніше/);
+      // налаштування: довідник підключено, адреса — у полі
+      await page.goto(srv.url + '#/m/settings');
+      await page.waitForSelector('.m-set-staff .m-src-st[data-src-state="ref"]');
+      assert.equal(await page.$eval('input[name="s_staff_source"]', (e) => e.value), H.REF_SOURCE);
+      assert.match(await page.textContent('.m-src-res .m-sync[data-sync="failed"]'), /Останнє оновлення не вдалося/);
+
+      // PIN-и не зберігаються ніде в браузері: у таблиці демо-сервера — лише ключовані хеші, на планшеті — нічого
+      await page.evaluate(() => LocalBackend.store.save());
+      for (const pin of [H.REF_PINS.E101, H.REF_PINS.E103, '11223344', '27182818', '31415926']) {
+        assert.deepEqual(await H.storageHits(page, pin), [], 'PIN ' + pin.slice(0, 2) + '… у сховищах браузера');
+      }
+      assert.deepEqual(await H.storagePinProps(page, { skip: [H.DEMO_DB] }), []);
+
+      // 360 px: «Персонал» у режимі довідника — без горизонтальної прокрутки
+      await page.setViewportSize({ width: 360, height: 740 });
+      await page.goto(srv.url + '#/m/staff');
+      await page.waitForSelector('[data-staff-ref]');
+      await page.waitForSelector('.m-staff-ref tr[data-open]');
+      const o = await H.horizontalOverflow(page);
+      assert.ok(o.over <= 1, '«Персонал» (довідник), 360 px: ' + JSON.stringify(o));
+    }));
+
+    test('360 px: вибір людини, клавіатура PIN, вхід керівника, «Персонал», «Налаштування», «Журнал», «Огляд» — без горизонтальної прокрутки; кнопки — під палець', T, () => run({
+      viewport: { width: 360, height: 740 }, config: () => H.localConfig()
+    }, async ({ page, srv }) => {
+      const noScroll = async (what) => { const o = await H.horizontalOverflow(page); assert.ok(o.over <= 1, what + ': ширше за екран на ' + o.over + ' px ' + JSON.stringify(o.wide)); };
+      const fits = async (sel, what) => assert.deepEqual(await modalOverflow(page, sel), [], what);
+      const heights = (sel) => page.$$eval(sel, (els) => els.map((e) => Math.round(e.getBoundingClientRect().height)));
+      await page.goto(srv.url + '#/line/L1');
+      await page.waitForSelector('.op-status.st-run', { timeout: 30000 });
+      await page.click('#tbOp');
+      await page.waitForSelector('.modal-operator');
+      await fits('.modal-operator', 'вікно вибору людини');
+      let h = await heights('.modal-operator [data-staff]');
+      assert.ok(h.length === 5 && h.every((x) => x >= 56), 'кнопки людей не нижчі за 56 px: ' + h.join(', '));
+      await page.click('.modal-operator [data-staff="S1"]');
+      await page.waitForSelector('.modal-keypad[data-kp="operator"]');
+      await H.pinError(page, '9999');
+      await fits('.modal-keypad', 'клавіатура PIN з відмовою');
+      h = await heights('.modal-keypad .kp-key');
+      assert.ok(h.every((x) => x >= 52), 'клавіші не нижчі за 52 px: ' + h.join(', '));
+      await H.enterPin(page, '1111');
+      await page.waitForSelector('.modal-operator', { state: 'detached' });
+      await H.waitLevel(page, 'pin');
+      await noScroll('екран лінії, оператор із замком у верхній панелі');
+
+      await page.goto(srv.url + '#/m/staff');
+      await page.waitForSelector('.modal-admin');
+      await fits('.modal-admin', 'вхід для керівництва');
+      h = await heights('.modal-admin [data-staff], .modal-admin [data-adm="emergency"]');
+      assert.ok(h.every((x) => x >= 44), 'кнопки входу не нижчі за 44 px: ' + h.join(', '));
+      await H.managerLogin(page, 'S7', '1234');
+      await page.waitForSelector('.m-staff tr[data-open]');
+      await noScroll('«Персонал»');
+      await page.click('[data-m="add-staff"]');
+      await page.waitForSelector('.m-formm');
+      await fits('.m-formm', 'форма людини');
+      await page.keyboard.press('Escape');
+      await page.waitForSelector('.m-formm', { state: 'detached' });
+      await page.goto(srv.url + '#/m/settings');
+      await page.waitForSelector('.m-set-staff');
+      await noScroll('«Налаштування»');
+      await page.goto(srv.url + '#/m/journal?period=7&auth=weak');
+      await page.waitForSelector('.m-jtbl tr[data-open]', { timeout: 20000 });
+      await noScroll('«Журнал», лише слабкі');
+      await page.goto(srv.url + '#/m/overview');
+      await page.waitForSelector('a.m-kpi[href^="#/m/journal?period=7&auth=weak"]');
+      await noScroll('«Огляд»');
+    }));
+  });
+
   describe('віддалений режим (dev-server: Server.gs над таблицею в памʼяті)', () => {
     test('майстер: адреса + токен + перевірка → лінії з таблиці → чек-лист запуску і запуск → рядки в аркушах', T, () => run({ seed: true }, async ({ page, srv }) => {
       const DEV = 'Планшет e2e · лінія 2';
@@ -588,6 +1316,8 @@ if (skip) {
       assert.equal(ev[0]['Стан'], 'Працює');
       assert.equal(ev[0]['Попередній стан'], 'Не працює');
       assert.equal(ev[0]['Оператор'], 'Ігор Мельник');
+      assert.equal(ev[0]['ID працівника'], 'S2');
+      assert.equal(ev[0]['Підтвердження особи'], 'Без PIN', 'людина зі списку ввійшла без PIN (його в неї немає) — це підтвердив токен сервера');
       assert.equal(ev[0]['Продукт / формат'], 'Кетчуп «Лагідний» 250 г');
       assert.equal(ev[0]['Пристрій'], DEV);
       assert.ok(!isNaN(Date.parse(ev[0]['Час'])), 'Час — дата');
@@ -600,6 +1330,7 @@ if (skip) {
       assert.equal(checks[0]['Коли'], 'Запуск');
       assert.equal(checks[0]['Результат'], 'Норма');
       assert.equal(checks[0]['Оператор'], 'Ігор Мельник');
+      assert.deepEqual([checks[0]['ID працівника'], checks[0]['Підтвердження особи']], ['S2', 'Без PIN']);
       const ans = (await H.sheet(srv, 'Чек-листи — відповіді')).rows.filter((r) => r['ID чек-листа'] === checks[0].ID);
       assert.equal(ans.length, checks[0]['Пунктів']);
       assert.ok(ans.some((a) => a['Значення'] === 'Норма'));
@@ -612,6 +1343,7 @@ if (skip) {
       await page.goto(srv.url + '#/line/L1');
       await page.waitForSelector('.op-status.st-run', { timeout: 20000 });
       await page.waitForFunction(() => Api.net().online === true);
+      await H.waitLevel(page, 'none');                // сеанс версії 1.1 → тихий повторний вхід (PIN у людини немає)
 
       await H.control(srv, { down: true });
       await page.click('[data-act=stop]');
@@ -663,6 +1395,7 @@ if (skip) {
       for (const id of ids) assert.equal(byId(rows, id).length, 1, 'рядок ' + id + ' рівно один');
       assert.deepEqual(ids.map((id) => byId(rows, id)[0]['Стан']), ['Простій', 'Працює']);
       assert.equal(byId(rows, ids[0])[0]['Причина'], 'Очікування');
+      assert.deepEqual(ids.map((id) => byId(rows, id)[0]['Підтвердження особи']), ['Без PIN', 'Без PIN'], 'записи з черги підтверджує токен входу, отриманий до «аварії»');
       const reqs = (await (await fetch(srv.url + '__requests')).json()).requests;
       assert.ok(reqs.some((r) => r.lost && r.action === 'batch'), 'була «втрачена» відповідь');
       assert.ok(reqs.some((r) => (r.results || []).includes('duplicate')), 'повтор розпізнано як дублікат');
@@ -672,12 +1405,13 @@ if (skip) {
 
     test('мережа блокує POST → резервний канал JSONP: запис доходить у таблицю', T, () => run({
       seed: true, allow: H.NET_NOISE,
-      config: (srv) => H.remoteConfig(srv.endpoint, srv.token, { device: 'Планшет JSONP', operator: H.operatorFor('S1', 'Олена Коваленко') })
+      config: (srv) => H.remoteConfig(srv.endpoint, srv.token, { device: 'Планшет JSONP', operator: H.operatorFor('S4', 'Сергій Ткаченко') })
     }, async ({ page, srv }) => {
       await H.control(srv, { blockPost: true });
       await page.goto(srv.url + '#/line/L1');
       await page.waitForSelector('.op-status.st-run', { timeout: 20000 });
       await page.waitForFunction(() => Api.net().transport === 'jsonp' && Api.net().online === true, null, { timeout: 15000 });
+      await H.waitLevel(page, 'none');                // сеанс версії 1.1 → тихий повторний вхід — теж резервним каналом
       await page.click('[data-act=stop]');
       await page.waitForSelector('.op-reasons');
       await page.click('.op-reasons .chip[data-value="Перерва"]');
@@ -688,7 +1422,9 @@ if (skip) {
       assert.equal(ev.length, 1);
       assert.equal(ev[0]['Стан'], 'Простій');
       assert.equal(ev[0]['Пристрій'], 'Планшет JSONP');
+      assert.deepEqual([ev[0]['ID працівника'], ev[0]['Підтвердження особи']], ['S4', 'Без PIN'], 'токен входу доїхав і резервним каналом');
       const reqs = (await (await fetch(srv.url + '__requests')).json()).requests;
+      assert.ok(reqs.some((r) => r.method === 'GET' && r.action === 'login' && r.ok), 'вхід без PIN — GET-запитом (JSONP)');
       assert.ok(reqs.some((r) => r.method === 'GET' && r.action === 'batch' && r.ok), 'пакет записів надіслано GET-запитом (JSONP)');
       assert.ok(!reqs.some((r) => r.method === 'POST'), 'POST не дійшов до сервера');
     }));
@@ -740,6 +1476,7 @@ if (skip) {
       await page.waitForSelector('.ltile');
       await page.evaluate(() => navigator.serviceWorker.ready);
       await page.waitForFunction(() => !!navigator.serviceWorker.controller, null, { timeout: 15000 });
+      await H.waitLevel(page, 'none');                // сеанс версії 1.1 → тихий повторний вхід, поки мережа є
       const cached = await page.evaluate(async () => {
         const keys = await caches.keys(), shell = keys.find((k) => /^fl-lines-shell-/.test(k));
         return shell ? (await (await caches.open(shell)).keys()).map((r) => new URL(r.url).pathname + new URL(r.url).search) : [];
@@ -749,8 +1486,9 @@ if (skip) {
       assert.ok(shell.includes('/assets/api.js?v=' + ASSET_V), 'SHELL_FILES з версією ' + ASSET_V);
       assert.deepEqual(shell.filter((u) => !cached.includes(u)), [], 'усі файли оболонки в кеші');
 
-      // мережі немає по-справжньому: context.setOffline не зачіпає запитів сервіс-воркера, тож сервер
-      // обриває ВСІ зʼєднання (статика й /exec) — оболонку можна взяти лише з кешу сервіс-воркера
+      // мережі немає по-справжньому: сервер обриває ВСІ зʼєднання (статика й /exec), а браузер — офлайн.
+      // (Чи дійдуть запити самого сервіс-воркера до сервера, залежить від версії Chromium: старіші офлайн-режим
+      // контексту до них не застосовували, новіші — застосовують; тому лічильник обірваних зʼєднань не перевіряємо.)
       await H.control(srv, { offline: true });
       await ctx.setOffline(true);                     // navigator.onLine = false на сторінці
       const before = await H.control(srv);
@@ -760,7 +1498,18 @@ if (skip) {
       assert.ok(await page.evaluate(() => !!navigator.serviceWorker.controller), 'сторінкою керує сервіс-воркер');
       const during = await H.control(srv);
       assert.equal(during.static_served, before.static_served, 'жодного статичного файлу з мережі');
-      assert.ok(during.dropped_static > before.dropped_static, 'сервіс-воркер спершу пробував мережу — зʼєднання обірвано');
+      // оболонка стартувала без мережі — з кешу: сторінку та всі її скрипти й стилі віддав сервіс-воркер (workerStart > 0),
+      // а запит повз нього (службова адреса емулятора, яку воркер не обробляє) зі сторінки не проходить
+      const net = await page.evaluate(async () => {
+        const probe = await fetch('__control?probe=' + Date.now(), { cache: 'no-store' }).then((r) => 'відповідь ' + r.status, () => 'немає мережі');
+        const nav = performance.getEntriesByType('navigation')[0];
+        const files = performance.getEntriesByType('resource').filter((e) => new URL(e.name).origin === location.origin && /\/assets\/[^?]+\.(?:js|css)(?:\?|$)/.test(e.name));
+        return { probe, nav: nav ? nav.workerStart : -1, files: files.length, viaSw: files.filter((e) => e.workerStart > 0).length, online: navigator.onLine };
+      });
+      assert.equal(net.probe, 'немає мережі', 'мережа недоступна й повз сервіс-воркер');
+      assert.equal(net.online, false);
+      assert.ok(net.nav > 0, 'сторінку віддав сервіс-воркер: ' + JSON.stringify(net));
+      assert.ok(net.files >= 10 && net.viaSw === net.files, 'усі скрипти й стилі оболонки віддав сервіс-воркер: ' + JSON.stringify(net));
       await page.goto(srv.url + '#/line/L1');
       await page.waitForSelector('.op-status.st-run');
       await page.click('[data-act=stop]');
@@ -778,6 +1527,7 @@ if (skip) {
       const ev = byId((await H.sheet(srv, 'Журнал стану')).rows, id);
       assert.equal(ev.length, 1);
       assert.equal(ev[0]['Стан'], 'Простій');
+      assert.deepEqual([ev[0]['ID працівника'], ev[0]['Підтвердження особи']], ['S4', 'Без PIN'], 'запис, зроблений без мережі, підтверджує токен входу, отриманий раніше');
     }));
 
     test('ТО з екрана лінії: «Позначити виконаним» → строк стає «У нормі», робота в «Журнал робіт»', T, () => run({
@@ -785,6 +1535,7 @@ if (skip) {
     }, async ({ page, srv }) => {
       await page.goto(srv.url + '#/');
       await page.waitForSelector('.ltile');
+      await H.waitLevel(page, 'none');                // сеанс версії 1.1 → тихий повторний вхід (PIN у людини немає)
       const d = await page.evaluate(() => App.state.due.filter((x) => x.status === 'due')[0]);
       assert.ok(d, 'у демо-даних є прострочена робота');
       await page.goto(srv.url + '#/line/' + d.line_id);
@@ -794,6 +1545,9 @@ if (skip) {
       await page.waitForSelector('.op-due-d');
       await page.click('.modal-foot .btn.primary');
       await page.waitForSelector('.op-wf-modal');
+      // виконавець — зі списку персоналу, типово той, хто на зміні; вільного поля для імені немає
+      assert.equal(await page.$eval('.op-wf-modal select[name="performer_id"]', (e) => e.value), 'S4');
+      assert.equal(await page.$('.op-wf-modal input[name="performer"]'), null);
       await page.click('.op-wf-modal .modal-foot .btn.primary');
       await page.waitForSelector('.op-wf-modal', { state: 'detached' });
       await H.waitQueueEmpty(page);
@@ -803,16 +1557,18 @@ if (skip) {
       const works = (await H.sheet(srv, 'Журнал робіт')).rows.filter((r) => r['ID регламенту'] === d.rule_id && r['Виконавець'] === 'Сергій Ткаченко');
       assert.equal(works.length, 1);
       assert.equal(works[0]['Що зроблено'], d.title);
+      assert.deepEqual([works[0]['ID виконавця'], works[0]['ID працівника'], works[0]['Підтвердження особи']], ['S4', 'S4', 'Без PIN']);
       // сервер теж вважає роботу виконаною
       const b = await (await fetch(srv.endpoint, { method: 'POST', body: JSON.stringify({ action: 'bootstrap', token: srv.token }) })).json();
       assert.equal(b.due.find((x) => x.rule_id === d.rule_id).status, 'ok');
     }));
 
-    test('керівник анулює подію в журналі → рядок перекреслено, у таблиці «Анульовано»', T, () => run({
+    test('керівник (аварійний вхід PIN власника) анулює подію в журналі → рядок перекреслено, у таблиці «Анульовано»; робота, записана з цим входом, — без підтвердженої особи', T, () => run({
       seed: true, config: (srv) => H.remoteConfig(srv.endpoint, srv.token, { device: 'Кабінет керівника' })
     }, async ({ page, srv }) => {
       await page.goto(srv.url + '#/m/journal');
-      await H.enterPin(page, PIN);
+      await H.emergencyLogin(page, PIN);
+      assert.deepEqual(await page.evaluate(() => [Api.adminInfo(), sessionStorage.getItem('fl_lines_admin')]), [{ kind: 'pin' }, PIN]);
       await page.waitForSelector('.m-jtbl tr[data-open]', { timeout: 20000 });
       const idx = await page.$$eval('.m-jtbl tr[data-open]', (rows) => {
         const r = rows.find((x) => x.querySelector('.m-kind.k-events') && !x.classList.contains('is-void'));
@@ -834,6 +1590,21 @@ if (skip) {
       assert.equal(ev.length, 1, 'подія ' + id);
       assert.equal(ev[0]['Анульовано'], true);
       assert.equal(ev[0]['Причина анулювання'], 'Помилковий запис (e2e)');
+      assert.equal(ev[0]['Хто анулював'], 'PIN власника', 'аварійний вхід — без імені');
+
+      // ТО «Позначити виконаним» з аварійним входом: виконавець — зі списку персоналу, а той, хто записав, невідомий —
+      // запис лишається без підтвердженої особи (тому керівникам і потрібен особистий вхід)
+      await page.goto(srv.url + '#/m/maint');
+      await page.waitForSelector('[data-due-done]', { timeout: 20000 });
+      const ruleId = await page.$eval('[data-due-done]', (e) => e.getAttribute('data-due-done'));
+      await page.click(`[data-due-done="${ruleId}"]`);
+      await page.waitForSelector('.op-wf-modal select[name="performer_id"]');
+      await page.selectOption('.op-wf-modal select[name="performer_id"]', 'S6');
+      await page.click('.op-wf-modal .modal-foot .btn.primary');
+      await page.waitForSelector('.op-wf-modal', { state: 'detached' });
+      await H.waitQueueEmpty(page);
+      const wk = (await H.sheet(srv, 'Журнал робіт')).rows.filter((r) => r['ID регламенту'] === ruleId).at(-1);
+      assert.deepEqual([wk['Виконавець'], wk['ID виконавця'], wk['ID працівника'], wk['Підтвердження особи']], ['Віктор Олійник', 'S6', '', 'Немає в списку персоналу']);
     }));
 
     test('миття перед запуском не «витрачає» чек-лист і не знімає оператора; показник менший за попередній — лише «скинуто / замінено»', T, () => run({
@@ -891,6 +1662,7 @@ if (skip) {
       const rd = (await H.sheet(srv, 'Показники лічильників')).rows.filter((r) => r['ID лічильника'] === 'M3').at(-1);
       assert.equal(rd['Значення'], 5);
       assert.equal(rd['Лічильник скинуто / замінено'], true);
+      assert.deepEqual([rd['Оператор'], rd['ID працівника'], rd['Підтвердження особи']], ['Ігор Мельник', 'S2', 'Без PIN'], 'показник — теж із людиною зі списку й позначкою');
       const m3 = (await H.sheet(srv, 'Лічильники')).rows.find((r) => r.ID === 'M3');
       assert.equal(m3['Поточне значення'], 5);
       assert.ok(m3['Останнє скидання'], 'лічильник знає момент скидання');
@@ -941,6 +1713,133 @@ if (skip) {
       await page.goto(srv.url + '#/line/L2');
       await page.waitForSelector('.op-status.st-run');
       assert.equal(await page.$('.op-warn.bad [data-act=late-check]'), null, 'на екрані лінії немає «Лінія працює без чек-листа»');
+    }));
+
+    test('немає звʼязку: людину вибрано без перевірки PIN → записи з позначкою «офлайн» → звʼязок є → один раз пропонує ввести PIN → далі записи з PIN', T, () => run({
+      seed: true, allow: H.NET_NOISE, config: (srv) => H.remoteConfig(srv.endpoint, srv.token, { device: 'Планшет лінії 1' })
+    }, async ({ page, srv }) => {
+      await page.goto(srv.url + '#/line/L1');
+      await page.waitForSelector('.op-status.st-run', { timeout: 20000 });
+      await page.waitForFunction(() => Api.net().online === true);
+
+      // сервер недоступний, і планшет про це вже знає
+      await H.control(srv, { down: true });
+      await page.evaluate(() => Api.call('ping', {}));
+      await page.waitForFunction(() => Api.net().online === false, null, { timeout: 15000 });
+      await page.click('#tbOp');
+      await page.waitForSelector('.modal-operator');
+      assert.equal(await page.$eval('.modal-operator [data-staff="S1"]', (e) => e.getAttribute('data-pin')), '1', 'у людини є PIN');
+      await page.click('.modal-operator [data-staff="S1"]');
+      const t = await waitToast(page, /PIN не перевірено/);
+      assert.deepEqual([t.tone, t.text], ['warn', 'Немає зв’язку — PIN не перевірено. Записи буде позначено.']);
+      await page.waitForSelector('.modal-operator', { state: 'detached' });
+      assert.equal(await page.$('.modal-keypad'), null, 'без звʼязку PIN не питають — перевірити його нікому');
+      let op = await H.waitLevel(page, 'offline');
+      assert.deepEqual(Object.keys(op).sort(), ['level', 'name', 'position', 'short_name', 'since', 'staff_id'], 'сеанс без токена й без PIN');
+      assert.deepEqual(await chipOf(page), { level: 'offline', text: 'Коваленко О.', lock: false, dot: true });
+
+      // робота не зупиняється: запис стає в чергу з позначкою «вибрано без звʼязку»; вхід у чергу не потрапляє
+      await page.click('[data-act=stop]');
+      await page.waitForSelector('.op-reasons');
+      await page.click('.op-reasons .chip[data-value="Перерва"]');
+      await page.click('.modal-foot .btn.primary');
+      let s = await H.waitState(page, 'L1', 'stop');
+      assert.equal(s.pending, 1);
+      const q = await page.evaluate(() => Api.queue().map((x) => [x.action, x.params.id, x.params.staff_id, x.params.auth_hint, x.params.op_token === undefined]));
+      assert.deepEqual(q.map((x) => [x[0]].concat(x.slice(2))), [['event', 'S1', 'offline', true]]);
+      assert.deepEqual((await requestsOf(srv)).filter((r) => r.action === 'login'), [], 'до сервера вхід не дійшов');
+
+      // звʼязок є: запис доходить із позначкою «Офлайн, PIN не перевірено»
+      await H.control(srv, { down: false });
+      await page.evaluate(() => Api.flush(true));
+      await H.waitQueueEmpty(page);
+      let ev = byId((await H.sheet(srv, 'Журнал стану')).rows, q[0][1]);
+      assert.equal(ev.length, 1);
+      assert.deepEqual([ev[0]['Стан'], ev[0]['Оператор'], ev[0]['ID працівника'], ev[0]['Підтвердження особи']], ['Простій', 'Олена Коваленко', 'S1', 'Офлайн, PIN не перевірено']);
+
+      // … і планшет ОДИН раз пропонує підтвердити PIN (нічого не блокуючи)
+      const offer = await waitToast(page, /підтвердьте свій PIN/);
+      assert.deepEqual([offer.tone, offer.action], ['warn', 'Ввести PIN']);
+      assert.match(offer.text, /^Зв.язок є — підтвердьте свій PIN\. Поки що записи позначаються як непідтверджені\.$/);
+      await page.evaluate(() => App.refresh());
+      await page.evaluate(() => Api.call('ping', {}));
+      assert.equal((await toastsOf(page)).filter((x) => /підтвердьте свій PIN/.test(x.text)).length, 1, 'удруге не пропонує');
+      assert.equal(await page.evaluate(() => Api.config().operator.asked), true);
+      await page.click('#toasts .t.toast-warn button');
+      await page.waitForSelector('.modal-keypad[data-kp="operator"]');
+      assert.equal(await H.pinError(page, '0000'), 'Невірний PIN');
+      assert.equal((await H.waitLevel(page, 'offline')).staff_id, 'S1', 'невірний PIN зміну не перериває');
+      await H.enterPin(page, '1111');
+      await waitToast(page, /Особу підтверджено: Олена Коваленко/);
+      op = await H.waitLevel(page, 'pin');
+      assert.match(op.token, /^t1\|S1\|\d+\|\d+\|pin\|[0-9a-f]{40}$/);
+      assert.deepEqual(await chipOf(page), { level: 'pin', text: 'Коваленко О.', lock: true, dot: false });
+
+      // далі записи — з PIN
+      s = await resumeLine(page, 'L1');
+      await H.waitQueueEmpty(page);
+      ev = byId((await H.sheet(srv, 'Журнал стану')).rows, s.event_id);
+      assert.deepEqual([ev[0]['Стан'], ev[0]['ID працівника'], ev[0]['Підтвердження особи']], ['Працює', 'S1', 'PIN']);
+      assert.deepEqual(await H.storagePinProps(page), [], 'властивості pin у сховищах планшета');
+    }));
+
+    test('PIN не зберігається на планшеті й сам повторно не надсилається: PIN задає керівник → вхід оператора → канал звʼязку змінився → аварійний PIN власника лише в sessionStorage', T, () => run({
+      seed: true, adminPin: '90817263', allow: H.NET_NOISE, config: (srv) => H.remoteConfig(srv.endpoint, srv.token, { device: 'Планшет лінії 1' })
+    }, async ({ page, srv }) => {
+      // 8-значні PIN-и: пошук по сховищах не дасть випадкових збігів
+      const OWNER_PIN = '90817263', OP_PIN = '58392746', WRONG = '11223344';
+      const logins = async () => (await requestsOf(srv)).filter((r) => r.action === 'login').map((r) => [r.method, r.ok, r.error].join(' ').trim());
+
+      // керівник (аварійний вхід PIN власника) задає людині PIN у розділі «Персонал»
+      await page.goto(srv.url + '#/m/staff');
+      await H.emergencyLogin(page, OWNER_PIN);
+      await page.waitForSelector('.m-staff tr[data-open="S4"]', { timeout: 20000 });
+      await page.click('.m-staff tr[data-open="S4"]');
+      await page.waitForSelector('.m-formm');
+      await page.fill('.m-formm input[name=pin]', OP_PIN);
+      await page.click('.m-formm .modal-foot .btn.primary');
+      await page.waitForSelector('.m-formm', { state: 'detached', timeout: 15000 });
+      await page.waitForFunction(() => App.staff('S4').has_pin === true, null, { timeout: 15000 });
+
+      // планшет лінії: людина зі списку → PIN перевіряє сервер
+      await page.goto(srv.url + '#/line/L1');
+      await page.waitForSelector('.op-status.st-run');
+      await page.click('#tbOp');
+      await page.waitForSelector('.modal-operator');
+      await page.click('.modal-operator [data-staff="S4"]');
+      await page.waitForSelector('.modal-keypad[data-kp="operator"]');
+      assert.equal(await H.pinError(page, WRONG), 'Невірний PIN');
+      assert.deepEqual(await logins(), ['POST false BAD_PIN']);
+
+      // мережа перестала пропускати POST: вхід із PIN сам на резервний канал не переходить — PIN треба ввести ще раз
+      srv.blockPost(true);
+      assert.match(await H.pinError(page, OP_PIN), /^Зв.язок перемкнено на резервний канал — введіть PIN ще раз$/);
+      assert.equal(await page.evaluate(() => Api.net().transport), 'jsonp');
+      assert.deepEqual(await logins(), ['POST false BAD_PIN'], 'PIN удруге сам не надсилався');
+      assert.equal(await page.evaluate(() => App.operator()), null);
+      await H.enterPin(page, OP_PIN);
+      await page.waitForSelector('.modal-operator', { state: 'detached' });
+      const op = await H.waitLevel(page, 'pin');
+      assert.equal(op.staff_id, 'S4');
+      assert.deepEqual(await logins(), ['POST false BAD_PIN', 'GET true'], 'друга спроба — лише після того, як людина ввела PIN ще раз');
+
+      // запис — із підтвердженою особою (і резервним каналом теж)
+      const s = await stopLine(page, 'L1');
+      await H.waitQueueEmpty(page);
+      const ev = byId((await H.sheet(srv, 'Журнал стану')).rows, s.event_id);
+      assert.deepEqual([ev[0]['ID працівника'], ev[0]['Підтвердження особи']], ['S4', 'PIN']);
+      srv.blockPost(false);
+
+      // сховища браузера: жодного PIN — ні в налаштуваннях пристрою, ні в черзі, ні в кеші даних, ні в сеансах;
+      // виняток, як і раніше: аварійний PIN власника — у sessionStorage до закриття вкладки
+      const dump = await H.storageDump(page);
+      assert.deepEqual(await H.storageHits(page, OP_PIN), [], 'PIN працівника (вводили і в «Персоналі», і на клавіатурі)');
+      assert.deepEqual(await H.storageHits(page, WRONG), [], 'невірний PIN');
+      assert.deepEqual(await H.storageHits(page, OWNER_PIN), ['session:fl_lines_admin']);
+      assert.equal(dump.session.fl_lines_admin, OWNER_PIN);
+      assert.deepEqual(await H.storagePinProps(page), [], 'властивості pin');
+      assert.deepEqual(Object.keys(JSON.parse(dump.local.fl_lines_v1).operator).sort(), ['exp', 'level', 'name', 'position', 'short_name', 'since', 'staff_id', 'token']);
+      assert.deepEqual(await page.evaluate(() => [Api.queue().length, Api.rejected().length]), [0, 0], 'вхід не стає ні в чергу, ні в журнал відхилених');
     }));
   });
 }

@@ -1,9 +1,11 @@
 /* Помічники наскрізних тестів (tests/e2e.test.mjs): Playwright із глобального встановлення,
- * контекст браузера без мережевих шрифтів, майстер налаштування, PIN керівника, чек-лист,
- * очікування стану лінії, перевірки консолі й горизонтальної прокрутки. */
+ * контекст браузера без мережевих шрифтів, майстер налаштування, вхід оператора й керівника (клавіатура PIN),
+ * чек-лист, очікування стану лінії, перевірки консолі, горизонтальної прокрутки і сховищ браузера (PIN у них
+ * не буває), демо-дані в режимі довідника персоналу (вигадані люди). */
 import { createRequire } from 'node:module';
 import { execSync } from 'node:child_process';
 import { join } from 'node:path';
+import LinesCore from './load-core.mjs';
 
 /* Playwright: спершу локальний пакет, потім глобальний (npm root -g) → {chromium} | {error} */
 export function loadPlaywright() {
@@ -25,17 +27,23 @@ export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /* новий контекст: без сервіс-воркера (o.serviceWorkers:'allow' — з ним), пояс Києва,
    шрифти Google — порожня відповідь (офлайн-середовище); o.config — налаштування пристрою до завантаження;
-   o.hasTouch — сенсорний екран (page.touchscreen.tap) */
+   o.storage — {ключ localStorage: рядок} до завантаження (напр., демо-дані в режимі довідника — referenceDemo());
+   o.hasTouch — сенсорний екран (page.touchscreen.tap); o.scale — deviceScaleFactor (знімки екрана) */
 export async function newContext(browser, o = {}) {
   const ctx = await browser.newContext({
     viewport: o.viewport || { width: 1280, height: 800 }, serviceWorkers: o.serviceWorkers || 'block', locale: 'uk-UA',
-    timezoneId: 'Europe/Kyiv', deviceScaleFactor: 1, reducedMotion: 'reduce', hasTouch: !!o.hasTouch
+    timezoneId: 'Europe/Kyiv', deviceScaleFactor: o.scale || 1, reducedMotion: 'reduce', hasTouch: !!o.hasTouch
   });
   await ctx.route(/^https:\/\/fonts\.googleapis\.com\//, (r) => r.fulfill({ status: 200, contentType: 'text/css', headers: { 'Access-Control-Allow-Origin': '*' }, body: '' }));
   await ctx.route(/^https:\/\/fonts\.gstatic\.com\//, (r) => r.fulfill({ status: 200, contentType: 'font/woff2', headers: { 'Access-Control-Allow-Origin': '*' }, body: '' }));
-  if (o.config) {
-    /* try: скрипт виконується й у кадрах sandbox="" (перегляд листа в налаштуваннях) — там localStorage недоступний */
-    await ctx.addInitScript((c) => { try { if (!localStorage.getItem('fl_lines_v1')) localStorage.setItem('fl_lines_v1', JSON.stringify(c)); } catch (e) { /* кадр без сховища */ } }, o.config);
+  const init = { ...(o.storage || {}) };
+  if (o.config) init.fl_lines_v1 = JSON.stringify(o.config);
+  if (Object.keys(init).length) {
+    /* лише якщо ключа ще немає (скрипт виконується за кожного завантаження сторінки — дані застосунку не затираємо);
+       try: скрипт виконується й у кадрах sandbox="" (перегляд листа в налаштуваннях) — там localStorage недоступний */
+    await ctx.addInitScript((kv) => {
+      try { for (const k of Object.keys(kv)) if (!localStorage.getItem(k)) localStorage.setItem(k, kv[k]); } catch (e) { /* кадр без сховища */ }
+    }, init);
   }
   return ctx;
 }
@@ -98,16 +106,146 @@ export function remoteConfig(endpoint, token, extra = {}) {
 export function localConfig(extra = {}) {
   return { mode: 'local', device: 'Планшет тест', theme: 'dark', pinned_line: '', ...extra };
 }
+/* сеанс оператора, збережений версією 1.1 (без token / level): після першого обміну із сервером застосунок сам
+   входить ще раз — тихо, якщо PIN у людини не питають (рівень 'none'), інакше один раз пропонує ввести PIN */
 export function operatorFor(staffId, name) {
   return { staff_id: staffId, name, role: 'operator', since: new Date().toISOString() };
 }
+/* дочекатися рівня підтвердження особи в сеансі оператора: 'pin' | 'none' | 'offline' | 'unverified' | '' (нікого) */
+export async function waitLevel(page, level, timeout = 15000) {
+  await page.waitForFunction((lv) => App.sessionLevel(App.operator()) === lv, level, { timeout });
+  return page.evaluate(() => App.operator());
+}
 
-/* PIN керівника на екранній клавіатурі */
-export async function enterPin(page, pin) {
+/* ---------- клавіатура PIN (.modal-keypad[data-kp="operator" | "manager" | "emergency"]) ---------- */
+/* набрати PIN і натиснути «Увійти», не чекаючи, чим це скінчиться */
+export async function typePin(page, pin) {
   await page.waitForSelector('.modal-keypad');
   for (const k of String(pin)) await page.click(`.modal-keypad .kp-key[data-k="${k}"]`);
   await page.click('.modal-keypad .modal-foot .btn.primary');
+}
+/* PIN прийнято: клавіатура закрилася */
+export async function enterPin(page, pin) {
+  await typePin(page, pin);
   await page.waitForSelector('.modal-keypad', { state: 'detached', timeout: 15000 });
+}
+/* PIN не прийнято: клавіатура лишилася, під нею — причина → текст рядка помилки */
+export async function pinError(page, pin) {
+  await typePin(page, pin);
+  await page.waitForFunction(() => {
+    const e = document.querySelector('.modal-keypad .modal-err');
+    return !!e && !e.hidden && e.textContent.trim() !== '' && !document.querySelector('.modal-keypad.is-busy');
+  }, null, { timeout: 20000 });
+  return (await page.textContent('.modal-keypad .modal-err')).trim();
+}
+/* у відкритому вікні «Хто працює…» вибрати людину; pin — якщо має з’явитися клавіатура PIN */
+export async function pickOperator(page, staffId, pin) {
+  await page.waitForSelector('.modal-operator');
+  await page.click(`.modal-operator [data-staff="${staffId}"]`);
+  if (pin !== undefined) await enterPin(page, pin);
+  await page.waitForSelector('.modal-operator', { state: 'detached', timeout: 15000 });
+}
+/* люди у вікні вибору (оператора або входу керівника): [{id, pin: чи питатимуть PIN, on, off, name}] */
+export const pickItems = (page, modal = '.modal-operator') => page.$$eval(modal + ' [data-staff]', (els) => els.map((e) => ({
+  id: e.getAttribute('data-staff'), pin: e.getAttribute('data-pin') === '1', on: e.classList.contains('on'), off: e.classList.contains('is-off'),
+  name: (e.querySelector('b') || e).textContent.trim()
+})));
+/* «Вхід для керівництва»: особистий вхід (людина зі списку + її PIN) */
+export async function managerLogin(page, staffId, pin) {
+  await page.waitForSelector('.modal-admin');
+  await page.click(`.modal-admin [data-staff="${staffId}"]`);
+  await enterPin(page, pin);
+  await page.waitForSelector('.modal-admin', { state: 'detached', timeout: 15000 });
+}
+/* «Вхід для керівництва»: аварійний вхід (PIN власника) */
+export async function emergencyLogin(page, pin) {
+  await page.waitForSelector('.modal-admin');
+  await page.click('.modal-admin [data-adm="emergency"]');
+  await page.waitForSelector('.modal-keypad[data-kp="emergency"]');
+  await enterPin(page, pin);
+  await page.waitForSelector('.modal-admin', { state: 'detached', timeout: 15000 });
+}
+
+/* ---------- сховища браузера: PIN у них не буває ---------- */
+/* усе, що застосунок зберіг у браузері → {local: {ключ: значення}, session: {ключ: значення}} */
+export const storageDump = (page) => page.evaluate(() => {
+  const dump = (s) => { const o = {}; for (let i = 0; i < s.length; i++) { const k = s.key(i); o[k] = s.getItem(k); } return o; };
+  return { local: dump(localStorage), session: dump(sessionStorage) };
+});
+/* де у сховищах трапляється рядок (напр. PIN) → ['local:ключ', 'session:ключ', …]; o.skip — які місця не дивитися */
+export async function storageHits(page, needle, o = {}) {
+  const d = await storageDump(page), skip = o.skip || [], out = [];
+  for (const area of ['local', 'session']) {
+    for (const [k, v] of Object.entries(d[area])) {
+      const id = area + ':' + k;
+      if (!skip.includes(id) && (String(v).includes(needle) || k.includes(needle))) out.push(id);
+    }
+  }
+  return out;
+}
+/* де у сховищах є властивість із назвою pin (у JSON або в адресі запиту) → ['local:ключ', …] */
+export async function storagePinProps(page, o = {}) {
+  const d = await storageDump(page), skip = o.skip || [], out = [];
+  for (const area of ['local', 'session']) {
+    for (const [k, v] of Object.entries(d[area])) {
+      const id = area + ':' + k;
+      if (!skip.includes(id) && /"pin"\s*:|[?&]pin=|\\"pin\\"/.test(String(v))) out.push(id);
+    }
+  }
+  return out;
+}
+/* демо-режим: «таблиця» демо-сервера живе в localStorage цього ж браузера (LocalStore) — це дані сервера, не планшета;
+   людей, заведених уручну, вона зберігає з PIN, як і аркуш «Персонал» у Google-таблиці */
+export const DEMO_DB = 'local:fl_lines_demo_v1';
+
+/* ---------- демо-дані в режимі довідника персоналу ---------- */
+/* Довідник підприємства для тестів: УСІ люди, посади й адреса таблиці вигадані. Значення двох аркушів — як їх читає
+   хост (Server.gs) і передає ядру в importStaff. PIN-и тут 8-значні, щоб пошук по сховищах не давав випадкових збігів */
+export const REF_SOURCE = 'https://docs.google.com/spreadsheets/d/e2e-fixture-not-a-real-spreadsheet/edit';
+export const REF_PINS = { E101: '48261537', E103: '70395184', E104: '51730926', E108: '90420613' };
+export function refSheets(change) {
+  const positions = [
+    ['pos_id', 'Назва посади', 'Підрозділ', 'Ролі типові'],
+    ['op_fill', 'Оператор лінії фасування', 'Цех фасування', 'line.use'],
+    ['shift_master', 'Майстер зміни', 'Цех фасування', 'line.use shift.master line.admin'],
+    ['mechanic', 'Слюсар-ремонтник', 'Служба головного механіка', 'mech.use'],
+    ['chief_mech', 'Головний механік', 'Служба головного механіка', 'mech.use mech.admin'],
+    ['accountant', 'Бухгалтер', 'Бухгалтерія', ''],
+    ['prod_head', 'Начальник виробництва', 'Адміністрація', 'admin']
+  ];
+  const employees = [
+    ['emp_id', 'ПІБ повне', 'ПІБ короткий', 'pos_id', 'Статус', 'Email', 'PIN', 'Ролі додатково', 'Ролі відібрані'],
+    ['E101', 'Тарасенко Дарина Олегівна', 'Тарасенко Д. О.', 'op_fill', 'Активний', '', REF_PINS.E101, '', ''],
+    ['E102', 'Гнатюк Павло Іванович', 'Гнатюк П. І.', 'op_fill', 'Активний', '', '', '', ''],
+    ['E103', 'Романюк Оксана Василівна', 'Романюк О. В.', 'shift_master', 'Активний', 'o.romaniuk@example.com', REF_PINS.E103, '', ''],
+    ['E104', 'Савчук Богдан Миколайович', 'Савчук Б. М.', 'mechanic', 'Активний', '', REF_PINS.E104, '', ''],
+    ['E105', 'Литвин Ярослав Петрович', 'Литвин Я. П.', 'chief_mech', 'Активний', 'y.lytvyn@example.com', '', '', ''],   // керівник без PIN
+    ['E106', 'Кузьменко Ірина Степанівна', '', 'accountant', 'Активний', '', '', '', ''],                               // без ролей — без доступу
+    ['E107', 'Поліщук Леся Андріївна', '', 'op_fill', 'Звільнений', '', '', '', ''],                                    // не працює
+    ['E108', 'Дмитренко Назар Юрійович', 'Дмитренко Н. Ю.', 'prod_head', 'Активний', '', REF_PINS.E108, '', ''],        // лише «Керівництво»
+    ['E109', 'Ковальчук Зоя Марківна', '', 'op_fill', 'Активний', '', '12ab', '', '']                                   // PIN із помилкою — зауваження
+  ];
+  const ref = { employees, positions };
+  if (change) change(ref);
+  return ref;
+}
+/* Демо-дані (seedDemo) з уже підключеним довідником: ядро в Node → рядок для localStorage['fl_lines_demo_v1'].
+   LocalBackend відмовляє лише у ЗБЕРЕЖЕННІ адреси довідника; готові дані в режимі довідника він виконує як є
+   (секрет у збережених даних той самий, яким тут підписано хеші PIN).
+   o.lines — {emp_id: [ID ліній]}; o.settings — інші налаштування (напр. {roles_use: '-'}); o.sheets(ref) — зміни в довіднику;
+   o.failed — текст невдалого останнього оновлення → {storage: {ключ: рядок}, summary} */
+export function referenceDemo(o = {}) {
+  const secret = 'e2e-reference-demo-secret-0123456789abcdef';
+  const store = new LinesCore.MemoryStore();
+  LinesCore.seedDemo(store, {}, { now: new Date() });
+  const app = LinesCore.createApp(store, { secret });
+  const must = (r, what) => { if (!r || !r.ok) throw new Error('referenceDemo, ' + what + ': ' + JSON.stringify(r)); return r; };
+  must(app.handle({ action: 'settings_save', values: { staff_source: REF_SOURCE, ...(o.settings || {}) } }, { admin: true }), 'налаштування');
+  const summary = app.importStaff(refSheets(o.sheets));
+  for (const [id, lines] of Object.entries(o.lines || {})) must(app.handle({ action: 'save', table: 'staff', row: { id, line_ids: lines } }, { admin: true }), 'лінії ' + id);
+  if (o.failed) app.staffSyncFailed(o.failed);
+  const now = new Date().toISOString();
+  return { storage: { fl_lines_demo_v1: JSON.stringify({ v: 1, created: now, saved: now, secret, data: store.data }) }, summary };
 }
 
 /* заповнити чек-лист: усе в нормі; bad = {частина тексту пункту: значення} — число поза нормою з приміткою */
