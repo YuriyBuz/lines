@@ -21,9 +21,9 @@
         обліковий запис. Google покаже попередження
         «Google не перевірив цей застосунок» (Google hasn't verified this app) — це нормально для
         власного скрипту: натисніть «Додатково» (Advanced) → «Перейти до <назва проєкту> (небезпечно)»
-        → «Дозволити». Буде створено аркуші, налаштування, токен доступу, PIN керівника й тригери
-        (щоденний звіт, щогодинна перевірка строків ТО). Підсумок: із меню — у вікні таблиці; з редактора —
-        у «Журналі виконання» внизу редактора (вікна там немає).
+        → «Дозволити». Буде створено аркуші, налаштування, токен доступу, аварійний PIN керівника, секрет
+        підпису (AUTH_SECRET) й тригери (щоденний звіт; щогодини — строки ТО та оновлення персоналу з довідника).
+        Підсумок: із меню — у вікні таблиці; з редактора — у «Журналі виконання» внизу редактора (вікна там немає).
    5. Розгорнути → Нове розгортання → тип «Веб-застосунок»:
         Виконувати від імені: «Я» (Me)   ·   Хто має доступ: «Будь-хто» (Anyone).
       Скопіюйте URL веб-застосунку — він закінчується на /exec — і вставте його в меню
@@ -32,15 +32,41 @@
    6. Аркуш «Налаштування» → параметр «manager_emails»: адреси керівників через кому (або
       «Керівництво → Налаштування» в застосунку) — та/або «Email» працівників на аркуші «Персонал»:
       керівникам надходять усі листи, механікам і електрикам — про ТО й ремонти, контролю якості —
-      про зауваження в чек-листах (якщо задано «Лінії» — лише про ці лінії). Без жодної адреси
-      листи-нагадування НЕ надсилаються. Перевірка — меню «Облік ліній → Надіслати звіт зараз».
+      про зауваження в чек-листах (якщо задано «Лінії» — лише про ці лінії). Якщо підключено довідник
+      персоналу — листи йдуть на email із довідника тим, чия роль або посада є в «roles_notify». Без жодної
+      адреси листи-нагадування НЕ надсилаються. Перевірка — меню «Облік ліній → Надіслати звіт зараз».
    7. Меню «Облік ліній → Показати токен і PIN» — введіть адресу (/exec) і токен на планшетах
       (застосунок → «Google-таблиця підприємства» → «Далі» → «Адреса веб-застосунку (/exec)» і «Токен доступу»
-      → «Перевірити зв’язок»). PIN — для розділу «Керівництво» (4–8 цифр).
+      → «Перевірити зв’язок»). Керівники входять у «Керівництво» особисто — обирають себе й вводять власний
+      PIN; «PIN керівника» з цього вікна (4–8 цифр) — аварійний ключ власника таблиці.
    8. (Необовʼязково) «Облік ліній → Заповнити демо-даними» — лише в порожню таблицю.
+   9. (Необовʼязково) ПЕРСОНАЛ ІЗ ДОВІДНИКА ПІДПРИЄМСТВА. Якщо людей, посади, ролі та PIN веде окрема
+      Google-таблиця («довідник»: аркуші «_REF_Employees» і «_REF_Positions»), підключіть її:
+        а) обліковий запис, від імені якого працює скрипт (хто розгортав веб-застосунок і виконував
+           «Початкове налаштування»), повинен мати право ПЕРЕГЛЯДУ довідника — відкрийте довідник цим
+           записом або попросіть власника довідника надати доступ «Читач»;
+        б) меню «Облік ліній → Підключити довідник персоналу» → вставте посилання на довідник (або його ID).
+           Сервер прочитає довідник, перевірить стовпці й покаже підсумок: скільки людей, скільки з PIN,
+           хто може працювати на лініях і хто — відкривати «Керівництво». Те саме можна зробити в застосунку:
+           «Керівництво → Налаштування → Довідник персоналу». Назви аркушів довідника, якщо вони інші, —
+           параметри «staff_ref_employees» і «staff_ref_positions»; хто що може — «roles_use», «roles_admin»,
+           «roles_notify» (ролі з довідника або ID посад).
+      Далі персонал оновлюється сам щогодини (і з меню «Оновити персонал з довідника»). Аркуш «Персонал»
+      тоді заповнює довідник — тут редагують лише «Лінії». З довідника беруться тільки ID, ПІБ, посада,
+      підрозділ, статус, email і ролі; PIN зберігається лише як ключований хеш (стовпець «PIN (хеш)») і
+      перевіряється на сервері — на планшети й у журнали не потрапляє ні PIN, ні хеш. Решту стовпців
+      довідника (телефони, дати, паролі …) застосунок не копіює. Щоб повернутися до ручного ведення —
+      очистьте параметр «staff_source».
    ОНОВЛЕННЯ КОДУ: замініть Core.gs / Server.gs (і appsscript.json, якщо змінився) → знову
    «Облік ліній → Початкове налаштування» (дані не зачіпає; підтвердить нові дозволи) → Розгорнути →
    Керування розгортаннями → ✎ Редагувати → Версія: «Нова версія» → Розгорнути. URL лишається тим самим.
+   ОНОВЛЕННЯ З ВЕРСІЇ 1.1 ДО 1.2: вставте заново ОБИДВА файли — Core.gs (повний вміст assets/core.js) і
+   Server.gs (appsscript.json не змінився, нових дозволів немає) → «Початкове налаштування» → нова версія
+   розгортання, як вище. «Початкове налаштування» допише нові стовпці й параметри, нічого не видаляючи:
+   на аркуші «Персонал» колишній стовпець «Посада» (там стояла роль: Оператор, Керівник …) лишається як
+   є, а роль кожної людини копіюється в новий стовпець «Роль в обліку»; люди, їхні PIN і «Лінії»
+   зберігаються; у журналах зʼявляються стовпці «Підтвердження особи», «Хто анулював» тощо. Планшети
+   після оновлення попросять працівників увійти ще раз. Після цього за потреби підключіть довідник (п. 9).
    ЧАСОВИЙ ПОЯС: змінюйте лише параметр «tz» (Керівництво → Налаштування) — застосунок сам переведе
    пояс таблиці, зберігши час записів. Не змінюйте пояс у «Файл → Налаштування таблиці»: Google
    тлумачить уже записані дати в новому поясі, і час усіх записів зсувається.
@@ -49,8 +75,9 @@
 
    ДОЗВОЛИ (oauthScopes в appsscript.json):
      spreadsheets         — ця таблиця (SpreadsheetApp.getActiveSpreadsheet(): аркуші, діапазони,
-                            перевірка даних, flush) і створення таблиці-архіву (SpreadsheetApp.create,
-                            лише з меню «Архівувати старі чек-листи»); openById не використовується;
+                            перевірка даних, flush), створення таблиці-архіву (SpreadsheetApp.create,
+                            лише з меню «Архівувати старі чек-листи») і ЧИТАННЯ довідника персоналу
+                            (SpreadsheetApp.openById — лише в readStaffRef_, лише два його аркуші);
      script.container.ui  — SpreadsheetApp.getUi(): меню, повідомлення й запити (лише з меню);
      script.scriptapp     — ScriptApp: тригери (newTrigger / getProjectTriggers / deleteTrigger),
                             getService().getUrl();
@@ -59,14 +86,19 @@
    Session.getScriptTimeZone, Logger / console.
 
    Властивості скрипту (Script Properties): API_TOKEN, ADMIN_PIN (створює setup; лише 4–8 цифр — інший
-   на планшеті не ввести, setup і «Показати токен і PIN» про це попередять), API_URL (адреса
-   …/exec — меню «Вказати адресу веб-застосунку»); службові: DAILY_TRIGGER (година й пояс
+   на планшеті не ввести, setup і «Показати токен і PIN» про це попередять; це аварійний ключ власника —
+   керівники входять власним PIN), API_URL (адреса …/exec — меню «Вказати адресу веб-застосунку»);
+   AUTH_SECRET — секрет підпису (64 шістнадцяткові символи): ним підписано токени входу працівників і
+   хеші PIN на аркуші «Персонал». Створюється сам за першої потреби, ніде не показується й не потрапляє
+   в журнал; вручну його не змінюйте й нікому не передавайте. Щоб замінити (напр. після витоку) —
+   видаліть властивість: сервер створить новий секрет, усі входи буде скасовано, а хеші PIN одразу
+   перезаписано з довідника. Службові: DAILY_TRIGGER (година й пояс
    тригера звіту), LAST_DAILY (день, за який щоденний звіт уже надіслано або не потрібен; невдале
    надсилання за наявності отримувачів — ліміт чи збій пошти — щогодинна задача повторює до кінця дня).
    Лише оголошення var / function на верхньому рівні (порядок завантаження файлів не важливий).
    ===================================================================== */
 
-var SERVER_VERSION = '1.1.0';
+var SERVER_VERSION = '1.2.0';
 var LOCK_WAIT_MS = 25000;               // скільки чекати блокування перед відповіддю LOCKED
 var CHUNK_ROWS = 500;                   // since(): читання журналу знизу вгору порціями
 var UPDATE_GAP_ROWS = 50;               // update(): рядки ближче за це — одна група
@@ -75,6 +107,16 @@ var FIND_GAP_ROWS = 20;                 // findBy(): знайдені рядки
 var ADMIN_FAILS_PER_DEVICE = 10;        // невдалих спроб PIN керівника з одного пристрою …
 var ADMIN_FAILS_GLOBAL = 60;            // … і з усіх пристроїв разом …
 var ADMIN_WINDOW_SEC = 600;             // … за 10 хвилин
+var LOGIN_FAILS_PER_DEVICE = 5;         // невірних PIN працівника: на одну людину з одного пристрою …
+var LOGIN_FAILS_PER_STAFF = 15;         // … на одну людину з усіх пристроїв …
+var LOGIN_FAILS_GLOBAL = 100;           // … і на всіх разом — за ті самі 10 хвилин
+var LOGIN_LOCK_MS = 5000;               // скільки чекати блокування, щоб записати невдалу спробу без втрат
+var AUTH_SECRET_RE = /^[0-9a-f]{64}$/;  // секрет підпису (властивість скрипту AUTH_SECRET)
+var AUTH_FRESH_ = false;                // у цьому виконанні створено новий AUTH_SECRET (див. secretSync_)
+var LOCK_HELD_ = 0;                     // це виконання вже тримає блокування скрипту (глибина; див. SheetStore.lock)
+var REF_ISSUES_SHOWN = 5;               // скільки зауважень довідника показувати у вікні меню
+var REF_MOVED_MSG = 'Налаштування довідника персоналу щойно змінилися — повторіть спробу';
+var REF_OFF_MSG = 'Довідник персоналу не підключено — вкажіть його адресу в налаштуваннях';
 var MENU_TITLE = 'Облік ліній';
 var MAIL_NAME = 'Облік ліній';
 var JSONP_RE = /^[A-Za-z_$][\w$]{0,63}$/;
@@ -83,7 +125,13 @@ var SERVICE_BG = '#d9d9d9';
 var SERVICE_FG = '#5f5f5f';
 var NOTE_SERVICE = 'Службовий стовпець: його заповнює система. Не змінюйте вручну — значення буде перераховано.';
 var NOTE_SECRET = 'PIN працівника (4–8 цифр, необовʼязково). Стовпець має формат «Звичайний текст» — PIN із нулем ' +
-  'на початку (0427) зберігається як є; не змінюйте формат. На планшети передається лише його хеш.';
+  'на початку (0427) зберігається як є; не змінюйте формат. PIN перевіряє сервер — на планшети він не передається. ' +
+  'Якщо підключено довідник персоналу, PIN береться з довідника, а цей стовпець не діє.';
+var NOTE_PIN_HASH = 'Службовий стовпець: ключований хеш PIN із довідника персоналу (сам PIN у цій таблиці не зберігається). ' +
+  'Заповнюється під час оновлення з довідника. Не змінюйте й не копіюйте вручну.';
+var NOTE_STAFF_REF = 'Персонал підключено до довідника підприємства: людей, посади, ролі та PIN веде довідник, аркуш ' +
+  'оновлюється автоматично (щогодини та з меню «Облік ліній → Оновити персонал з довідника»). Тут редагують лише ' +
+  'стовпець «Лінії» — решту змін буде перезаписано.';
 var CELL_LIMIT = 10000000;              // ліміт клітинок Google-таблиці (усі аркуші, і порожні клітинки теж)
 var CELL_WARN = 7000000;                // з цього обсягу — попередження в щоденному звіті
 var GROW_ROWS = 500;                    // запас рядків, що додається в кінець аркуша
@@ -129,7 +177,7 @@ function doPost(e) {
     return jsonOut_({ ok: false, error: 'BAD_REQUEST', message: 'Некоректний JSON у тілі запиту' });
   }
   var p = (e && e.parameter) || {};
-  for (var k in p) if (has_(p, k) && !has_(req, k) && k !== 'callback') req[k] = p[k];
+  for (var k in p) if (has_(p, k) && !has_(req, k) && k !== 'callback' && k !== '__proto__') req[k] = p[k];
   return jsonOut_(handleRequest_(req));
 }
 
@@ -138,9 +186,10 @@ function getRequest_(p) {
   if (p.payload) {
     var o = JSON.parse(String(p.payload));
     if (!o || typeof o !== 'object' || Array.isArray(o)) throw new Error('payload is not an object');
-    for (k in o) if (has_(o, k)) req[k] = o[k];
+    // ключ "__proto__" не копіюємо: присвоєння req['__proto__'] підмінило б прототип запиту (і «успадковані» поля)
+    for (k in o) if (has_(o, k) && k !== '__proto__') req[k] = o[k];
   }
-  for (k in p) if (has_(p, k) && k !== 'payload' && k !== 'callback') req[k] = p[k];
+  for (k in p) if (has_(p, k) && k !== 'payload' && k !== 'callback' && k !== '__proto__') req[k] = p[k];
   return req;
 }
 
@@ -154,12 +203,16 @@ function jsonpOut_(cb, o) {
 }
 
 /* =====================================================================
-   Обробка запиту: токен → PIN керівника → дія ядра (запис — під блокуванням) → листи
+   Обробка запиту: токен → права керівника (аварійний PIN власника або особистий вхід) → дія ядра
+   (запис — під блокуванням) → листи
    (читання — без блокування; лише якщо воно знайшло рядки таблиці без відліку — persistInit_)
+   Окремо: login — обмеження спроб PIN (loginAction_); staff_sync і settings_save з адресою довідника —
+   довідник персоналу читає сам сервер (staffSyncAction_, settingsRef_); клієнт передати його не може.
    ===================================================================== */
 function handleRequest_(req) {
   try {
     req = req && typeof req === 'object' && !Array.isArray(req) ? req : {};
+    stripRef_(req);
     var action = str_(req.action);
     var info = has_(LinesCore.ACTIONS, action) ? LinesCore.ACTIONS[action] : null;
     var props = PropertiesService.getScriptProperties();
@@ -172,10 +225,28 @@ function handleRequest_(req) {
     var adm = adminAuth_(req, props);
     if (info && info.admin && adm.limited) return errOut_('RATE_LIMIT');
     var ctx = { admin: adm.admin, device: str_(req.device).slice(0, 120) };
-    var store = new SheetStore();
-    var app = LinesCore.createApp(store, gasEnv_());
+    var store = new SheetStore(), env = gasEnv_();
+    var app = LinesCore.createApp(store, env);
+    secretSync_(store, app);
+    if (action === 'login') return loginAction_(req, ctx, app, env.secret);
+    if (info && info.admin) {
+      // Дія керівника: аварійний PIN власника (adminAuth_) або особистий вхід — токен із login (req.op_token), роль
+      // керівника і вхід саме з PIN. Ядро перевіряє це й саме, але без прав дію не передаємо йому взагалі: запис
+      // керівника має виконуватися лише під блокуванням. «Персонал» заради токена читаємо тільки тут
+      if (!ctx.admin) {
+        var who = app.actor(req);
+        if (!who || !who.admin) return errOut_('ADMIN_REQUIRED');
+      }
+      if (action === 'staff_sync') return staffSyncAction_(req, ctx, store, app);
+      if (action === 'settings_save') {
+        var ch = refChange_(req.values, store, env, app);
+        if (ch && ch.error) return ch.error;
+        if (ch) return settingsRef_(req, ctx, store, env, app, ch);
+      }
+    }
     var res;
-    if (info && info.write && (!info.admin || ctx.admin)) {
+    if (info && info.write) {
+      var held = action === 'batch' ? batchHold_(req) : [];
       res = store.lock(function () {
         var r = app.handle(req, ctx);
         var list = takeNotify_(r);
@@ -185,6 +256,7 @@ function handleRequest_(req) {
         if (r && r.ok) afterWrite_(action, req, store, app);
         return r;
       });
+      batchUnhold_(res, held);
     } else {
       res = app.handle(req, ctx);
       takeNotify_(res);
@@ -198,6 +270,164 @@ function handleRequest_(req) {
     }
     return LinesCore.util.errorResponse(e);
   }
+}
+
+/* Довідник персоналу в запит (req._ref) кладе лише сам сервер — після того, як прочитав його з таблиці підприємства.
+   Усе, що надіслав клієнт під цим імʼям (і в операціях пакета), викидається одразу після розбору запиту: інакше
+   можна було б «підсунути» довідник із власними людьми, ролями керівника та відомим PIN */
+function stripRef_(req) {
+  dropRef_(req);
+  if (Array.isArray(req.ops)) req.ops.forEach(dropRef_);
+}
+function dropRef_(o) {
+  if (!o || typeof o !== 'object') return;
+  delete o._ref;
+  delete o.__proto__;                        // власне поле "__proto__" з JSON: копії запиту нічого з нього не успадкують
+  if (o._ref !== undefined) o._ref = null;   // значення з прототипу (якщо він усе ж підмінений) перекриваємо власним порожнім
+}
+
+/* Вхід працівника (login): PIN перевіряє ядро, сервер обмежує підбір трьома лічильниками CacheService (вікно —
+   ADMIN_WINDOW_SEC): людина + пристрій, людина з усіх пристроїв, усі разом. Рахується лише відповідь BAD_PIN;
+   повтор того самого невірного PIN з того самого пристрою — один раз; вдалий вхід скидає лічильник «людина +
+   пристрій». У кеші — тільки ключований відбиток останньої невдалої спроби, не PIN; PIN не потрапляє й у журнал.
+   Запит без PIN підбором бути не може — його не обмежуємо. Блокування сховища тут не потрібне (login — читання) */
+function loginAction_(req, ctx, app, secret) {
+  var sid = LinesCore.util.toStr(req.staff_id), pin = LinesCore.util.toStr(req.pin);
+  if (!sid || !pin) return app.handle(req, ctx);
+  var cache = CacheService.getScriptCache(), K = loginKeys_(sid, req.device);
+  var d = failGet_(cache, K.dev), p = failGet_(cache, K.staff), g = failGet_(cache, K.all);
+  if (d.n >= LOGIN_FAILS_PER_DEVICE || p.n >= LOGIN_FAILS_PER_STAFF || g.n >= LOGIN_FAILS_GLOBAL) return errOut_('RATE_LIMIT');
+  var res = app.handle(req, ctx);
+  if (res && res.ok) {
+    try { cache.remove(K.dev); } catch (e) { /* кеш недоступний */ }
+  } else if (res && res.error === 'BAD_PIN') {
+    loginFail_(cache, K, LinesCore.hmac(secret, 'login-fail|' + sid + '|' + pin).slice(0, 16));
+  }
+  return res;
+}
+function loginKeys_(sid, device) {
+  return { dev: 'fl_lg_' + LinesCore.sha256('lg:' + JSON.stringify([sid, str_(device)])).slice(0, 32),
+    staff: 'fl_ls_' + LinesCore.sha256('ls:' + sid).slice(0, 32), all: 'fl_lg_all' };
+}
+/* записати невдалу спробу. Під коротким блокуванням скрипту — щоб паралельні запити не «губили» спроби одна одної
+   (кожен прочитав би той самий лічильник і записав +1); блокування зайняте — рахуємо без нього */
+function loginFail_(cache, K, mark) {
+  var lk = null;
+  if (LOCK_HELD_ === 0) {
+    try { lk = LockService.getScriptLock(); if (!lk.tryLock(LOGIN_LOCK_MS)) lk = null; } catch (e) { lk = null; }
+  }
+  try {
+    var d = failGet_(cache, K.dev);
+    if (d.last === mark) return;             // той самий невірний PIN з цього пристрою вже враховано
+    d.last = mark;
+    failBump_(cache, K.dev, d);
+    failBump_(cache, K.staff, failGet_(cache, K.staff));
+    failBump_(cache, K.all, failGet_(cache, K.all));
+  } finally {
+    if (lk) lk.releaseLock();
+  }
+}
+
+/* Дія staff_sync («Оновити зараз» у «Керівництві»): довідник читає сервер — поза блокуванням (чужа таблиця, повільно),
+   а запис у «Персонал» робить ядро під блокуванням, отримавши прочитане в req._ref */
+function staffSyncAction_(req, ctx, store, app) {
+  var S = app.settings();
+  if (!S.staff_source) return errOut_('BAD_REQUEST', REF_OFF_MSG);
+  var ref;
+  try { ref = readRefNoted_(store, app, S); } catch (e) { return LinesCore.util.errorResponse(e); }
+  return store.lock(function () {
+    if (!refSame_(ref, refAddr_(app.settings()))) return errOut_('BAD_REQUEST', REF_MOVED_MSG);
+    req._ref = ref;
+    var r;
+    try { r = app.handle(req, ctx); } finally { delete req._ref; }
+    if (r && r.ok) staffNoteSafe_(store, app);
+    return r;
+  });
+}
+
+/* адреса довідника в налаштуваннях S: {id — ID таблиці ('' — не задано), sheets — назви двох аркушів} */
+function refAddr_(S) {
+  return { id: LinesCore.util.sheetId(S.staff_source), sheets: [str_(S.staff_ref_employees), str_(S.staff_ref_positions)] };
+}
+function refSame_(a, b) { return a.id === b.id && a.sheets[0] === b.sheets[0] && a.sheets[1] === b.sheets[1]; }
+
+/* застосунок ядра над копією налаштувань (і персоналу) в памʼяті — «сухий» прогін дій без запису в таблицю */
+function dryApp_(store, env, withStaff) {
+  var data = { settings: store.all('settings') };
+  if (withStaff) data.staff = store.all('staff');
+  return LinesCore.createApp(new LinesCore.MemoryStore(data), env);
+}
+
+/* Чи змінює settings_save підключення довідника: нова непорожня адреса або інші назви його аркушів, коли адресу
+   задано. → null (звичайне збереження: і очищення адреси — назад до ручного ведення) | {error: відповідь ядра —
+   значення не пройшли перевірку} | {S: налаштування, якими вони стануть}. Нові значення тлумачить саме ядро
+   («сухий» прогін), а не сервер */
+function refChange_(values, store, env, app) {
+  if (!values || typeof values !== 'object' || Array.isArray(values)) return null;
+  if (!has_(values, 'staff_source') && !has_(values, 'staff_ref_employees') && !has_(values, 'staff_ref_positions')) return null;
+  var dry = dryApp_(store, env, false);
+  var r = dry.handle({ action: 'settings_save', values: values }, { admin: true });
+  if (!r || !r.ok) return { error: r };
+  var S = dry.settings(), next = refAddr_(S);
+  if (!next.id || refSame_(next, refAddr_(app.settings()))) return null;
+  return { S: S };
+}
+/* settings_save, що підключає довідник: спершу читаємо його за НОВОЮ адресою й назвами аркушів (поза блокуванням).
+   Не прочитали — BAD_REQUEST, і нічого не збережено; прочитали — зберігаємо разом із людьми (saveWithRef_) */
+function settingsRef_(req, ctx, store, env, app, ch) {
+  var ref;
+  try { ref = readStaffRef_(ch.S); } catch (e) { return LinesCore.util.errorResponse(e); }
+  return store.lock(function () {
+    var r = saveWithRef_(store, env, app, req.values, ref, ctx, req.op_token);
+    if (r && r.ok) afterWrite_('settings_save', req, store, app);
+    return r;
+  });
+}
+/* Під блокуванням: зберегти налаштування values разом із людьми з щойно прочитаного довідника ref. Спершу все
+   перевіряється в памʼяті на свіжих даних: значення чи довідник не годяться (немає стовпця, жодного активного …) —
+   у таблицю не потрапляє нічого. Потім насправді: решта параметрів (списки ролей, назви аркушів) → люди з довідника
+   → адреса довідника; режим перемикається останнім, коли люди вже є в «Персонал».
+   → відповідь settings_save, до якої додано staff_sync — підсумок синхронізації */
+function saveWithRef_(store, env, app, values, ref, ctx, opToken) {
+  var dry = dryApp_(store, env, true);
+  var d = dry.handle({ action: 'settings_save', values: values }, { admin: true });
+  if (!d || !d.ok) return d;
+  if (!refSame_(ref, refAddr_(dry.settings()))) return errOut_('BAD_REQUEST', REF_MOVED_MSG);
+  try { dry.importStaff(ref); } catch (e) { return LinesCore.util.errorResponse(e); }
+  var first = {}, last = {}, k;
+  for (k in values) {
+    if (!has_(values, k)) continue;
+    if (k === 'staff_source') last[k] = values[k]; else first[k] = values[k];
+  }
+  var r = app.handle({ action: 'settings_save', values: first, op_token: opToken }, ctx);    // і права керівника — ще раз, уже під блокуванням
+  if (!r || !r.ok) return r;
+  var sum = app.importStaff(ref);
+  r = app.handle({ action: 'settings_save', values: last, op_token: opToken }, ctx);
+  if (r && r.ok) r.staff_sync = LinesCore.wire(sum);
+  return r;
+}
+
+/* settings_save у пакеті не може підключати довідник персоналу чи міняти назви його аркушів: довідник читає сервер,
+   і лише окремим запитом (інакше режим довідника ввімкнувся б без перевірки й без людей). Такі операції до ядра
+   не доходять — на їхньому місці у відповіді пакета помилка; решта операцій виконується. Очистити адресу можна */
+function batchHold_(req) {
+  var held = [], keep = [];
+  if (!Array.isArray(req.ops) || req.ops.length > 50) return held;      // завеликий пакет ядро відхилить цілком
+  req.ops.forEach(function (op, i) {
+    var v = op && typeof op === 'object' && str_(op.action) === 'settings_save' ? op.values : null;
+    if (v && typeof v === 'object' && (str_(v.staff_source) !== '' || has_(v, 'staff_ref_employees') || has_(v, 'staff_ref_positions'))) {
+      held.push({ at: i, op_id: op.op_id !== undefined ? op.op_id : null });
+    } else keep.push(op);
+  });
+  if (held.length) req.ops = keep;
+  return held;
+}
+function batchUnhold_(res, held) {
+  if (!held.length || !res || !res.ok || !Array.isArray(res.results)) return;
+  held.forEach(function (x) {
+    res.results.splice(x.at, 0, { op_id: x.op_id, ok: false, error: 'BAD_REQUEST',
+      message: 'Довідник персоналу підключають окремим запитом, не в пакеті' });
+  });
 }
 
 /* READ-дія знайшла рядки регламенту / агрегатів, додані прямо в таблиці без відліку («Відлік від дати» /
@@ -266,10 +496,12 @@ function takeNotify_(r) {
   return out;
 }
 
-/* після успішного запису: зміна години звіту / поясу → тригер і пояс таблиці */
+/* після успішного запису: зміна години звіту / поясу → тригер і пояс таблиці; зміна адреси довідника → примітка
+   на аркуші «Персонал» */
 function afterWrite_(action, req, store, app) {
   if (action !== 'settings_save' || !req.values || typeof req.values !== 'object') return;
   var v = req.values;
+  if (has_(v, 'staff_source')) staffNoteSafe_(store, app);
   if (!has_(v, 'digest_hour') && !has_(v, 'tz')) return;
   var S = app.settings();
   try { syncTriggers_(S, false); } catch (e) { console.warn('Тригер звіту не оновлено: ' + errText_(e)); }
@@ -319,7 +551,7 @@ function deliver_(store, app, list, opt) {
     var status = 'sent', error = '';
     if (!to.length) {
       status = 'error';
-      error = 'Немає отримувачів: заповніть ' + mailWhere_();
+      error = 'Немає отримувачів: заповніть ' + mailWhere_(app);
     } else {
       if (quota === null) quota = mailQuota_();
       if (quota < to.length) {
@@ -347,20 +579,19 @@ function deliver_(store, app, list, opt) {
   if (rows.length) app.logNotices(rows);
   return out;
 }
-/* де задати отримувачів листів (для повідомлень) */
-function mailWhere_() {
+/* де задати отримувачів листів (для повідомлень); app — щоб підказати про довідник, якщо персонал ведеться з нього */
+function mailWhere_(app) {
+  if (app && app.settings().staff_source) {
+    return '«manager_emails» на аркуші «' + LinesCore.SCHEMA.settings.sheet + '» або email у довіднику персоналу ' +
+      'людям, чия роль чи посада є в параметрі «roles_notify»';
+  }
   return '«manager_emails» на аркуші «' + LinesCore.SCHEMA.settings.sheet + '» або «Email» працівника з посадою «' +
     LinesCore.LABELS.role.manager + '» на аркуші «' + LinesCore.SCHEMA.staff.sheet + '»';
 }
-/* отримувачі щоденного звіту без побудови самого звіту (як у ядрі: «manager_emails» + активні
-   працівники з посадою «Керівник» і email на аркуші «Персонал») */
-function digestTo_(store, S) {
-  var to = S.manager_emails.slice();
-  store.all('staff').forEach(function (r) {
-    var p = LinesCore.norm('staff', r);
-    if (p.active && p.role === 'manager') to = to.concat(LinesCore.util.toEmails(p.email));
-  });
-  return to.filter(LinesCore.util.isEmail);
+/* отримувачі щоденного звіту без побудови самого звіту — ті самі, що в ядрі: «manager_emails» і люди з
+   «Персонал» (вручну — роль «Керівник»; з довідника — ролі з «roles_notify») */
+function digestTo_(app) {
+  return app.recipients('digest');
 }
 function noticeIndex_(store) {
   var sent = {}, seen = {};
@@ -377,10 +608,11 @@ function mailQuota_() {
 }
 
 /* =====================================================================
-   Середовище для ядра: час через Utilities (часовий пояс заводу), id через getUuid
+   Середовище для ядра: час через Utilities (часовий пояс заводу), id через getUuid, секрет підпису
    ===================================================================== */
 function gasEnv_() {
   var okTz = {}, C = { key: {}, start: {}, part: {} }, nC = 0;
+  var secret = authSecret_();
   function checkTz(tz) {
     if (!has_(okTz, tz)) okTz[tz] = tzKnown_(tz);
     if (!okTz[tz]) throw new Error('Невідомий часовий пояс: ' + tz);
@@ -392,6 +624,7 @@ function gasEnv_() {
     return (C[kind][k] = fn());
   }
   return {
+    secret: secret,
     now: function () { return new Date(); },
     uuid: function () { return Utilities.getUuid().replace(/-/g, '').slice(0, 12); },
     // межі доби припадають на цілі хвилини — кеш за хвилиною точний
@@ -412,6 +645,148 @@ function gasEnv_() {
     }
   };
 }
+/* Секрет підпису — властивість скрипту AUTH_SECRET (64 шістнадцяткові символи): ним ключуються хеші PIN на аркуші
+   «Персонал» і підписуються токени входу працівників. Створюється сам за першої потреби (не лише в setup) — під
+   блокуванням скрипту, щоб два одночасні запити не створили два різні секрети. Ніде не показується, не повертається
+   й не потрапляє в журнал. Новий секрет скасовує всі входи, а хеші PIN треба перезаписати з довідника (secretSync_).
+   Виклик — поза блокуванням сховища (gasEnv_ створюють до store.lock); якщо це виконання блокування вже тримає,
+   вдруге його не беремо й не звільняємо */
+function authSecret_() {
+  var props = PropertiesService.getScriptProperties(), s = str_(props.getProperty('AUTH_SECRET'));
+  if (AUTH_SECRET_RE.test(s)) return s;
+  var lk = null;
+  if (LOCK_HELD_ === 0) {
+    lk = LockService.getScriptLock();
+    if (!lk.tryLock(LOCK_WAIT_MS)) throw LinesCore.util.AppError('LOCKED');
+  }
+  try {
+    s = str_(props.getProperty('AUTH_SECRET'));          // поки чекали блокування — секрет міг створити інший запит
+    if (!AUTH_SECRET_RE.test(s)) {
+      if (s) console.warn('Властивість AUTH_SECRET мала некоректний вигляд — створено новий секрет (входи працівників скасовано)');
+      s = randomBytes_(32).map(function (b) { return (b < 16 ? '0' : '') + b.toString(16); }).join('');
+      props.setProperty('AUTH_SECRET', s);
+      AUTH_FRESH_ = true;
+    }
+  } finally {
+    if (lk) lk.releaseLock();
+  }
+  return s;
+}
+/* У цьому виконанні створено новий AUTH_SECRET (уперше після оновлення до 1.2 або властивість видалили): хеші PIN на
+   аркуші «Персонал» підписані попереднім секретом і вже не збігаються — одразу оновлюємо персонал з довідника (якщо
+   його підключено). Не вдалося — причина в журналі та в staff_sync_note; щогодинна задача спробує знову */
+function secretSync_(store, app) {
+  if (!AUTH_FRESH_) return;
+  AUTH_FRESH_ = false;
+  try {
+    if (!app.settings().staff_source) return;
+    syncStaff_(store, app);
+    console.log('Створено новий AUTH_SECRET — персонал оновлено з довідника');
+  } catch (e) {
+    console.error('Створено новий AUTH_SECRET, але персонал із довідника не оновлено: ' + errText_(e));
+  }
+}
+
+/* =====================================================================
+   Довідник персоналу підприємства (окрема Google-таблиця)
+   ===================================================================== */
+
+/* Прочитати довідник: адреса — S.staff_source (посилання або ID), аркуші — S.staff_ref_employees і
+   S.staff_ref_positions → {employees, positions — значення аркушів цілком; id, sheets — звідки прочитано}.
+   Єдине місце, де сервер відкриває чужу таблицю (openById), і лише для читання.
+   УВАГА: рядки довідника містять особисті дані (телефони, дати народження, паролі, PIN). Їх не можна ні записувати
+   в журнал, ні повертати клієнту, ні зберігати: прочитане йде тільки в app.importStaff, який бере дозволені стовпці,
+   а PIN одразу перетворює на ключований хеш. Про помилки в журнал — лише текст помилки.
+   Помилки — AppError BAD_REQUEST із текстом для керівника */
+function readStaffRef_(S) {
+  var bad = function (text) { return LinesCore.util.AppError('BAD_REQUEST', text); };
+  var id = LinesCore.util.sheetId(S.staff_source);
+  if (!id) throw bad('Адресу довідника персоналу не розпізнано — вкажіть посилання на Google-таблицю довідника або її ID');
+  var names = [str_(S.staff_ref_employees), str_(S.staff_ref_positions)], ss;
+  try {
+    ss = SpreadsheetApp.openById(id);
+  } catch (e) {
+    var why = errText_(e);
+    console.warn('Довідник персоналу не відкрито: ' + why);
+    if (/is missing|deleted|permission|read access|not found|could be found|openById/i.test(why)) {
+      throw bad('Не вдалося відкрити довідник персоналу: таблицю не знайдено або до неї немає доступу. Перевірте адресу ' +
+        'й надайте право перегляду обліковому запису, від імені якого працює скрипт (власник розгортання веб-застосунку)');
+    }
+    throw bad('Не вдалося відкрити довідник персоналу (збій Google Таблиць) — спробуйте ще раз за хвилину. Якщо повторюється — ' +
+      'перевірте адресу довідника й право перегляду для облікового запису, від імені якого працює скрипт');
+  }
+  var out = { id: id, sheets: names };
+  ['employees', 'positions'].forEach(function (key, i) {
+    var sh = names[i] ? ss.getSheetByName(names[i]) : null;
+    if (!sh) {
+      throw bad('У довіднику персоналу немає аркуша «' + names[i] + '». Перевірте назви аркушів у налаштуваннях ' +
+        '(staff_ref_employees, staff_ref_positions)');
+    }
+    out[key] = sh.getDataRange().getValues();
+  });
+  return out;
+}
+/* прочитати довідник; не вдалося — причина записується в налаштування (staff_sync_note, під блокуванням), помилка — далі */
+function readRefNoted_(store, app, S) {
+  try {
+    return readStaffRef_(S);
+  } catch (e) {
+    var msg = errText_(e);
+    try { store.lock(function () { app.staffSyncFailed(msg); }); } catch (e2) { console.warn('Причину не записано в налаштування: ' + errText_(e2)); }
+    throw e;
+  }
+}
+/* Оновити аркуш «Персонал» з довідника: читання — поза блокуванням, запис (app.importStaff) — під ним.
+   → підсумок importStaff; помилка (довідник не прочитано, немає стовпця …) — AppError, причина вже в staff_sync_note */
+function syncStaff_(store, app, opts) {
+  var S = app.settings();
+  if (!S.staff_source) throw LinesCore.util.AppError('BAD_REQUEST', REF_OFF_MSG);
+  var ref = readRefNoted_(store, app, S);
+  return store.lock(function () {
+    if (!refSame_(ref, refAddr_(app.settings()))) throw LinesCore.util.AppError('BAD_REQUEST', REF_MOVED_MSG);
+    var sum = app.importStaff(ref, opts);
+    staffNoteSafe_(store, app);
+    return sum;
+  });
+}
+/* підсумок синхронізації без імен і зауважень — для журналу виконання та результатів задач */
+function syncBrief_(s) {
+  return { ok: true, total: s.total, active: s.active, added: s.added, updated: s.updated, deactivated: s.deactivated,
+    with_pin: s.with_pin, can_use: s.can_use, can_admin: s.can_admin, issues: s.issues_total };
+}
+/* підсумок синхронізації для вікна меню: числа та перші кілька зауважень (PIN у зауваженнях не буває) */
+function syncText_(s) {
+  var t = 'Активних працівників: ' + s.active + ' (рядків у довіднику: ' + s.total + ').' +
+    '\nЗ PIN: ' + s.with_pin + '.' +
+    '\nМожуть працювати на планшетах ліній: ' + s.can_use + '.' +
+    '\nМожуть відкривати «Керівництво» (власним PIN): ' + s.can_admin + '.' +
+    '\nДодано: ' + s.added + ', змінено: ' + s.updated + ', вимкнено: ' + s.deactivated + '.';
+  if (!s.can_use) t += '\nУвага: ніхто не має ролі для роботи на лініях — перевірте параметр «roles_use».';
+  if (!s.can_admin) t += '\nУвага: ніхто не має ролі для «Керівництва» — перевірте параметр «roles_admin» (доти діє лише аварійний PIN).';
+  var list = s.issues || [];
+  if (s.issues_total) {
+    t += '\n\nЗауваження до довідника (' + s.issues_total + '):';
+    list.slice(0, REF_ISSUES_SHOWN).forEach(function (x) { t += '\n• ' + (x.name || x.emp_id || 'рядок') + ': ' + x.text; });
+    if (s.issues_total > REF_ISSUES_SHOWN) {
+      t += '\n… і ще ' + (s.issues_total - REF_ISSUES_SHOWN) + '. Повний перелік — у застосунку: «Керівництво → Персонал».';
+    }
+  }
+  return t;
+}
+/* Примітка на заголовку «ID» аркуша «Персонал»: у режимі довідника — що список веде довідник і тут редагують лише
+   «Лінії»; у ручному режимі примітки немає */
+function staffNote_(store, app) {
+  var sh = store.sheet_('staff');
+  if (!sh) return;
+  var col = store.head_('staff').map.id;
+  if (!col) return;
+  var want = app.settings().staff_source ? NOTE_STAFF_REF : '', cell = sh.getRange(1, col);
+  if (String(cell.getNote() || '') !== want) cell.setNote(want);
+}
+function staffNoteSafe_(store, app) {
+  try { staffNote_(store, app); } catch (e) { console.warn('Примітку аркуша «Персонал» не оновлено: ' + errText_(e)); }
+}
+
 /* Utilities.formatDate мовчки підставляє GMT для невідомого поясу (напр. старі дані без
    Europe/Kyiv) — тоді ядро перейде на синонім (Europe/Kiev). Пояс вважаємо відомим, якщо це
    UTC/GMT або якщо взимку чи влітку зсув не нульовий. */
@@ -444,6 +819,7 @@ function SheetStore(ss) {
   this.cbPending_ = {};                  // t → {sh, from, to}: прапорці для рядків, доданих під блокуванням
   this.depth_ = 0;
   this.created_ = [];
+  this.added_ = {};                      // t → коди стовпців, дописаних у вже наявний аркуш (ensureTable_)
   this.cbRule_ = null;
 }
 
@@ -811,15 +1187,21 @@ SheetStore.prototype.replace = function (t, rows) {
   return rows.length;
 };
 
-/* виключне виконання (LockService); вкладені виклики — без повторного блокування */
+/* виключне виконання (LockService); вкладені виклики — без повторного блокування. Блокування скрипту — одне на
+   виконання: якщо його вже тримає інше сховище цього ж виконання (LOCK_HELD_), вдруге не беремо й не звільняємо —
+   releaseLock() відпустив би й зовнішнє */
 SheetStore.prototype.lock = function (fn, waitMs) {
   if (this.depth_ > 0) {
     this.depth_++;
     try { return fn(); } finally { this.depth_--; }
   }
-  var lk = LockService.getScriptLock();
-  if (!lk.tryLock(waitMs || LOCK_WAIT_MS)) throw LinesCore.util.AppError('LOCKED');
+  var lk = null;
+  if (LOCK_HELD_ === 0) {
+    lk = LockService.getScriptLock();
+    if (!lk.tryLock(waitMs || LOCK_WAIT_MS)) throw LinesCore.util.AppError('LOCKED');
+  }
   this.depth_ = 1;
+  LOCK_HELD_++;
   this.forget_();                        // прочитане до блокування могло застаріти
   try {
     return fn();
@@ -827,7 +1209,8 @@ SheetStore.prototype.lock = function (fn, waitMs) {
     this.depth_ = 0;
     try { this.flushCheckboxes_(); } catch (e) { console.warn('Прапорці не додано: ' + errText_(e)); }
     try { SpreadsheetApp.flush(); } catch (e) { /* далі все одно звільняємо */ }
-    lk.releaseLock();
+    LOCK_HELD_--;
+    if (lk) lk.releaseLock();
   }
 };
 
@@ -855,6 +1238,7 @@ SheetStore.prototype.ensureTable_ = function (t, full) {
     var at = h.width + 1;
     growCols_(sh, at + add.length - 1);
     sh.getRange(1, at, 1, add.length).setValues([add.map(function (c) { return textCell_(c.t); })]);
+    if (!created) this.added_[t] = (this.added_[t] || []).concat(add.map(function (c) { return c.k; }));
     delete this.heads_[t];
     this.forget_(t);
     h = this.head_(t);
@@ -878,7 +1262,7 @@ SheetStore.prototype.format_ = function (t, sh, h, onlyCols, created) {
     if (!col) return;
     var head = sh.getRange(1, col);
     if (onlyCols) head.setFontWeight('bold');
-    if (c.service) head.setBackground(SERVICE_BG).setFontColor(SERVICE_FG).setNote(NOTE_SERVICE);
+    if (c.service) head.setBackground(SERVICE_BG).setFontColor(SERVICE_FG).setNote(c.secret ? NOTE_PIN_HASH : NOTE_SERVICE);
     else {
       head.setBackground(HEAD_BG);
       if (c.secret) head.setNote(NOTE_SECRET);
@@ -1033,16 +1417,19 @@ function fmtInt_(n) { return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))
    Задачі за розкладом і пункти меню
    ===================================================================== */
 
-/* виконати fn(store, app) під блокуванням */
-function withApp_(fn) {
+/* виконати fn(store, app, pre) під блокуванням; before(store, app) → pre — те, що робиться до блокування
+   (читання довідника персоналу) */
+function withApp_(fn, before) {
   var store = new SheetStore();
   var app = LinesCore.createApp(store, gasEnv_());
-  return store.lock(function () { return fn(store, app); });
+  secretSync_(store, app);
+  var pre = before ? before(store, app) : null;
+  return store.lock(function () { return fn(store, app, pre); });
 }
 /* задача тригера: LOCKED — у журнал (щоденну задачу надолужить щогодинна), інші помилки — далі (лист від Google) */
-function runJob_(name, fn) {
+function runJob_(name, fn, before) {
   try {
-    var r = withApp_(fn);
+    var r = withApp_(fn, before);
     console.log(name + ': ' + JSON.stringify(LinesCore.wire(r)));
     return r;
   } catch (e) {
@@ -1099,17 +1486,33 @@ function noteHtml_(html, note) {
   return m ? html.slice(0, m.index + m[0].length) + box + html.slice(m.index + m[0].length) : box + (html || '');
 }
 
-/* щогодини: сповіщення про роботи, строк яких настав (кожен ключ — один раз); пропущений щоденний звіт */
+/* щогодини: персонал із довідника (якщо підключено) → сповіщення про роботи, строк яких настав (кожен ключ — один
+   раз); пропущений щоденний звіт */
 function hourlyJob() {
-  return runJob_('hourlyJob', function (store, app) {
+  return runJob_('hourlyJob', function (store, app, staff) {
     var r = dueCheck_(store, app), now = new Date();
+    if (staff) r.staff_sync = staff;
+    if (!staff || !staff.ok) staffNoteSafe_(store, app);       // після вдалої синхронізації примітку вже оновлено
     try { syncTriggers_(app.settings(), false); } catch (e) { console.warn('Тригер звіту: ' + errText_(e)); }
     if (dailyMissed_(app, now)) {
       // збій звіту не зриває сповіщень про строки (вони вже надіслані); наступна година спробує знову
       try { r.daily = dailyWork_(store, app, now); } catch (e) { r.daily = { ok: false, error: errText_(e) }; console.error('Надолуження звіту: ' + errText_(e)); }
     }
     return r;
-  });
+  }, hourlySync_);
+}
+/* щогодинне оновлення персоналу з довідника — до основної роботи задачі. Збій (немає доступу, аркуша, стовпця,
+   зайняте блокування) не зупиняє перевірку строків: причина — в журналі (лише текст) і в staff_sync_note.
+   У результат задачі й журнал — тільки числа (syncBrief_), без імен */
+function hourlySync_(store, app) {
+  if (!app.settings().staff_source) return null;
+  try {
+    return syncBrief_(syncStaff_(store, app));
+  } catch (e) {
+    var er = LinesCore.util.errorResponse(e);
+    console.error('Персонал із довідника не оновлено: ' + er.message);
+    return { ok: false, error: er.error, message: er.message };
+  }
 }
 function dueCheck_(store, app) {
   var idx = noticeIndex_(store);
@@ -1127,9 +1530,16 @@ function setup() {
   return menu_('Початкове налаштування', function () {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var store = new SheetStore(ss);
-    var app = LinesCore.createApp(store, gasEnv_());
+    var app = LinesCore.createApp(store, gasEnv_());           // gasEnv_ створює AUTH_SECRET, якщо його ще немає
+    AUTH_FRESH_ = false;                                       // персонал нижче однаково оновлюється з довідника
+    // довідник персоналу (якщо підключено) читаємо до блокування: чужа таблиця — повільно; запис — уже під ним
+    var ref = null, refErr = '';
+    if (app.settings().staff_source) {
+      try { ref = readStaffRef_(app.settings()); } catch (e) { refErr = errText_(e); }
+    }
     return store.lock(function () {
       var created = store.ensureSchema(true);
+      var roles = upgradeStaff_(store);
       // налаштування: відсутні ключі з типовими значеннями; порожній опис — доповнюємо
       var have = {};
       store.all('settings').forEach(function (r) { var n = LinesCore.norm('settings', r); if (n.key && !have[n.key]) have[n.key] = n; });
@@ -1159,20 +1569,40 @@ function setup() {
       if (!props.getProperty('ADMIN_PIN')) { props.setProperty('ADMIN_PIN', newPin_()); gen.push('PIN керівника'); }
       var trig = syncTriggers_(S, true);
       var removed = dropDefaultSheet_(ss, store);
+      // персонал із довідника: щойно прочитане — в «Персонал»; не прочитано — причина в налаштуваннях і в підсумку
+      var staff = null;
+      if (S.staff_source) {
+        if (ref && !refSame_(ref, refAddr_(S))) { ref = null; refErr = REF_MOVED_MSG; }
+        if (ref) {
+          try { staff = app.importStaff(ref); } catch (e) { refErr = errText_(e); }
+        } else {
+          try { app.staffSyncFailed(refErr); } catch (e) { console.warn('Причину не записано в налаштування: ' + errText_(e)); }
+        }
+      }
+      staffNoteSafe_(store, app);
       var cells = gridCells_(ss), full = capacityNote_(cells);
       var steps = [];
       if (!apiUrl_(props)) {
         steps.push('Розгорнути → Нове розгортання → тип «Веб-застосунок» (виконувати від імені: «Я»; доступ: «Будь-хто») → ' +
           'скопіюйте URL, що закінчується на /exec, і вставте його в меню «' + MENU_TITLE + ' → Вказати адресу веб-застосунку (/exec)».');
       }
-      if (!digestTo_(store, S).length) {
+      if (!digestTo_(app).length) {
         steps.push('Аркуш «' + LinesCore.SCHEMA.settings.sheet + '» → параметр «manager_emails»: адреси керівників через кому ' +
-          '(або «Email» працівника з посадою «' + LinesCore.LABELS.role.manager + '» на аркуші «' + LinesCore.SCHEMA.staff.sheet + '»). ' +
+          (S.staff_source ? '(або email у довіднику персоналу людям, чия роль чи посада є в «roles_notify»). '
+            : '(або «Email» працівника з посадою «' + LinesCore.LABELS.role.manager + '» на аркуші «' + LinesCore.SCHEMA.staff.sheet + '»). ') +
           'Без них листи-нагадування не надсилаються керівництву. Перевірка — «' + MENU_TITLE + ' → Надіслати звіт зараз».');
       }
       steps.push('«' + MENU_TITLE + ' → Показати токен і PIN» — адреса й токен для планшетів.');
+      if (!S.staff_source) {
+        steps.push('Якщо людей, ролі та PIN веде окрема таблиця-довідник підприємства — «' + MENU_TITLE + ' → Підключити довідник персоналу».');
+      }
       var msg = 'Готово. ' + (created.length ? 'Створено аркуші: ' + created.join(', ') + '.' : 'Усі аркуші вже були.') +
         '\nНалаштувань додано: ' + add.length + '.' +
+        (roles ? '\nАркуш «' + LinesCore.SCHEMA.staff.sheet + '»: роль перенесено зі стовпця «' + staffTitle_('position') + '» у «' +
+          staffTitle_('role') + '» — рядків: ' + roles + '.' : '') +
+        (staff ? '\nПерсонал із довідника: активних — ' + staff.active + ', з PIN — ' + staff.with_pin + ', можуть працювати на лініях — ' +
+          staff.can_use + ', можуть відкривати «Керівництво» — ' + staff.can_admin + (staff.issues_total ? ', зауважень — ' + staff.issues_total : '') + '.' : '') +
+        (S.staff_source && !staff ? '\nУвага: персонал із довідника не оновлено. ' + refErr : '') +
         (gen.length ? '\nЗгенеровано: ' + gen.join(' і ') + '.' : '') +
         '\nТригери: щоденний звіт о ' + S.digest_hour + ':00 (' + S.tz + '), щогодинна перевірка строків ТО.' +
         (scriptTz && !sameTz_(scriptTz, S.tz) ? '\nУвага: пояс скрипту (' + scriptTz + ') відрізняється від поясу заводу (' + S.tz +
@@ -1182,15 +1612,50 @@ function setup() {
         (full ? '\nУвага: ' + full : '') +
         '\n\nДалі:\n' + steps.map(function (s, i) { return (i + 1) + '. ' + s; }).join('\n');
       return { ok: true, message: msg, created: created, settings_added: add.length, generated: gen,
-        triggers: trig, tz: S.tz, removed_sheet: removed, cells: cells };
+        triggers: trig, tz: S.tz, removed_sheet: removed, cells: cells, roles_copied: roles,
+        staff_sync: staff ? syncBrief_(staff) : (S.staff_source ? { ok: false, message: refErr } : null) };
     });
   });
+}
+function staffTitle_(k) {
+  var c = LinesCore.SCHEMA.staff.cols.filter(function (x) { return x.k === k; })[0];
+  return c ? c.t : k;
+}
+/* Перехід із версії 1.1: там роль людини (Оператор, Керівник …) стояла в стовпці «Посада». Тепер «Посада» — довільний
+   текст, а роль — окремий стовпець «Роль в обліку»: для рядків, де він порожній, а в «Посада» стоїть саме назва ролі,
+   роль копіюється туди («Посада» лишається як була; люди, PIN і «Лінії» не змінюються). Старий випадний список ролей
+   знімається зі стовпця «Посада» один раз — коли новий стовпець щойно дописано. → скільки рядків доповнено */
+function upgradeStaff_(store) {
+  var sh = store.sheet_('staff');
+  if (!sh) return 0;
+  var h = store.head_('staff');
+  if (!h.map.id || !h.map.position || !h.map.role) return 0;
+  if ((store.added_.staff || []).indexOf('role') >= 0 && sh.getMaxRows() > 1) {
+    sh.getRange(2, h.map.position, sh.getMaxRows() - 1, 1).clearDataValidations();
+  }
+  var patches = [], seen = {};
+  store.all('staff').forEach(function (r) {
+    var id = keyStr_(r.id), label = roleLabel_(r.position);
+    if (!id || has_(seen, id)) return;
+    seen[id] = 1;
+    if (label && str_(r.role) === '') patches.push({ id: id, role: label });
+  });
+  if (patches.length) store.update('staff', patches);
+  return patches.length;
+}
+/* текст — саме назва ролі в обліку (або її код) → назва ролі; інакше '' */
+function roleLabel_(text) {
+  var s = str_(text).toLowerCase(), L = LinesCore.LABELS.role;
+  if (!s) return '';
+  for (var code in L) if (has_(L, code) && (String(L[code]).toLowerCase() === s || code === s)) return L[code];
+  return '';
 }
 
 /* меню: Заповнити демо-даними (лише в порожню таблицю) */
 function seedDemoData() {
   return menu_('Демо-дані', function () {
     var store = new SheetStore(), env = gasEnv_();
+    if (AUTH_FRESH_) secretSync_(store, LinesCore.createApp(store, env));
     return store.lock(function () {
       if (store.all('lines').length) {
         return { ok: false, message: 'На аркуші «' + LinesCore.SCHEMA.lines.sheet + '» уже є дані. ' +
@@ -1213,7 +1678,7 @@ function sendDigestNow() {
   return menu_('Щоденний звіт', function () {
     return withApp_(function (store, app) {
       var now = new Date(), d = app.buildDigest(now);
-      if (!d.to.length) return { ok: false, message: 'Не задано отримувачів: заповніть ' + mailWhere_() + '.' };
+      if (!d.to.length) return { ok: false, message: 'Не задано отримувачів: заповніть ' + mailWhere_(app) + '.' };
       var r = deliver_(store, app, [{ key: 'digest:manual:' + now.getTime(), kind: 'digest', to: d.to,
         subject: d.subject, html: d.html, text: d.text }], { force: true })[0];
       return r.status === 'sent' ? { ok: true, to: r.to, message: 'Звіт надіслано: ' + r.to.join(', ') + '.' }
@@ -1257,7 +1722,8 @@ function recomputeAll() {
 
 /* меню: Показати токен і PIN. Адреса — лише …/exec: збережена власником (API_URL) або getUrl(), якщо
    він повернув саме …/exec. З меню getUrl() зазвичай дає …/dev (тестова адреса розгортання HEAD: лише
-   для редакторів, анонімний планшет отримає сторінку входу Google замість JSON) — її не показуємо. */
+   для редакторів, анонімний планшет отримає сторінку входу Google замість JSON) — її не показуємо.
+   Секрет підпису (AUTH_SECRET) тут не показується й нікуди не повертається. */
 function showSecrets() {
   var p = PropertiesService.getScriptProperties();
   var token = p.getProperty('API_TOKEN') || '', pin = p.getProperty('ADMIN_PIN') || '', url = apiUrl_(p), svc = '';
@@ -1271,7 +1737,10 @@ function showSecrets() {
     : 'Адреса API (URL веб-застосунку, …/exec):\n' + addr +
       '\n\nТокен доступу: ' + token + '\nPIN керівника: ' + pin +
       '\n\nНа планшеті: відкрийте застосунок → «Google-таблиця підприємства» → «Далі» → вставте «Адреса веб-застосунку (/exec)» ' +
-      'і «Токен доступу» → «Перевірити зв’язок». PIN — для розділу «Керівництво». Не передавайте токен і PIN стороннім.' +
+      'і «Токен доступу» → «Перевірити зв’язок».' +
+      '\n\nКерівники входять у розділ «Керівництво» особисто: обирають себе зі списку й вводять власний PIN (потрібна роль ' +
+      'керівника). «PIN керівника», показаний тут, — аварійний ключ власника таблиці: ним відкривають «Керівництво», коли ' +
+      'особистий вхід недоступний (ще немає людей із PIN, не працює довідник). Не передавайте токен і PIN стороннім.' +
       (pin && !pinOk_(pin) ? '\n\n' + pinWarn_() : '');
   say_('Токен і PIN', msg);
   return { ok: !!token, token: token, pin: pin, url: url, message: msg };
@@ -1308,6 +1777,62 @@ function setApiUrl(url) {
   });
 }
 
+/* меню: Підключити довідник персоналу. Запитує адресу довідника → читає його → зберігає адресу разом із людьми
+   (saveWithRef_: якщо довідник не годиться — нічого не змінюється) → показує підсумок. З редактора / тесту —
+   connectStaffRef('<посилання або ID>') */
+function connectStaffRef(address) {
+  return menu_('Довідник персоналу', function () {
+    var ui = uiOrNull_(), given = address;
+    if (given === undefined || given === null || typeof given === 'object') {
+      if (!ui) return { ok: false, message: 'Запустіть з меню таблиці «' + MENU_TITLE + ' → Підключити довідник персоналу».' };
+      var r = ui.prompt('Підключити довідник персоналу', 'Вставте посилання на Google-таблицю довідника персоналу (або її ID).\n\n' +
+        'Обліковий запис, від імені якого працює скрипт, повинен мати право перегляду довідника. Після підключення ' +
+        'людей, ролі та PIN веде довідник; на аркуші «' + LinesCore.SCHEMA.staff.sheet + '» редагують лише «Лінії».', ui.ButtonSet.OK_CANCEL);
+      if (r.getSelectedButton() !== ui.Button.OK) return { ok: false, cancelled: true };
+      given = r.getResponseText();
+    }
+    var adr = str_(given);
+    if (!LinesCore.util.sheetId(adr)) {
+      return { ok: false, message: 'Це не схоже на адресу Google-таблиці. Вставте посилання виду https://docs.google.com/spreadsheets/d/…/edit або ID таблиці.' };
+    }
+    var store = new SheetStore(), env = gasEnv_();
+    var app = LinesCore.createApp(store, env);
+    AUTH_FRESH_ = false;                                       // нижче — повна синхронізація
+    if (!store.sheet_('settings')) return { ok: false, message: 'Спершу виконайте «' + MENU_TITLE + ' → Початкове налаштування».' };
+    var S = app.settings();
+    S.staff_source = adr;
+    var ref;
+    try { ref = readStaffRef_(S); } catch (e) { return { ok: false, error: 'BAD_REQUEST', message: 'Довідник не підключено. ' + errText_(e) }; }
+    var res = store.lock(function () {
+      var x = saveWithRef_(store, env, app, { staff_source: adr }, ref, { admin: true, device: 'меню таблиці' }, '');
+      if (x && x.ok) staffNoteSafe_(store, app);
+      return x;
+    });
+    if (!res || !res.ok) return { ok: false, error: res && res.error, message: 'Довідник не підключено. ' + ((res && res.message) || '') };
+    return { ok: true, staff_sync: syncBrief_(res.staff_sync), message: 'Довідник персоналу підключено.\n' + syncText_(res.staff_sync) +
+      '\n\nДалі персонал оновлюється сам щогодини; одразу — «' + MENU_TITLE + ' → Оновити персонал з довідника».',
+      log: 'Довідник персоналу підключено. ' + res.staff_sync.note };
+  });
+}
+
+/* меню: Оновити персонал з довідника (зараз, не чекаючи щогодинної задачі) */
+function syncStaffNow() {
+  return menu_('Персонал із довідника', function () {
+    var store = new SheetStore();
+    var app = LinesCore.createApp(store, gasEnv_());
+    AUTH_FRESH_ = false;                                       // нижче — повна синхронізація
+    if (!app.settings().staff_source) {
+      return { ok: false, message: 'Довідник персоналу не підключено. Скористайтеся «' + MENU_TITLE + ' → Підключити довідник персоналу».' };
+    }
+    var sum;
+    try { sum = syncStaff_(store, app); } catch (e) {
+      var er = LinesCore.util.errorResponse(e);
+      return { ok: false, error: er.error, message: 'Персонал не оновлено. ' + er.message };
+    }
+    return { ok: true, staff_sync: syncBrief_(sum), message: 'Персонал оновлено з довідника.\n' + syncText_(sum), log: sum.note };
+  });
+}
+
 /* меню: Архівувати старі чек-листи. Чек-листи й відповіді, старші за N місяців, переносяться в нову
    таблицю «… — архів …» на Диску власника й видаляються з робочої (звільняє місце в ліміті 10 млн
    клітинок). Події, роботи й показники не архівуються: з них ядро перераховує мотогодини, лічильники
@@ -1335,6 +1860,7 @@ function archiveLogs(months) {
 function archiveOld_(months) {
   var t0 = Date.now(), env = gasEnv_(), ss = SpreadsheetApp.getActiveSpreadsheet();
   var app0 = LinesCore.createApp(new SheetStore(ss), env), K = app0.timeKit(), tz = app0.settings().tz;
+  secretSync_(app0.store, app0);
   var cutoff = K.start(monthsBack_(K.key(new Date()), months)), until = K.fmtD(cutoff);
   var dest = null, moved = {}, left = false;
   ARCHIVE_TABLES.forEach(function (t) {
@@ -1427,6 +1953,9 @@ function onOpen(e) {
     SpreadsheetApp.getUi().createMenu(MENU_TITLE)
       .addItem('Початкове налаштування', 'setup')
       .addItem('Заповнити демо-даними', 'seedDemoData')
+      .addSeparator()
+      .addItem('Підключити довідник персоналу', 'connectStaffRef')
+      .addItem('Оновити персонал з довідника', 'syncStaffNow')
       .addSeparator()
       .addItem('Надіслати звіт зараз', 'sendDigestNow')
       .addItem('Перевірити строки ТО зараз', 'checkDueNow')
@@ -1528,18 +2057,20 @@ function menu_(title, fn) {
     var er = LinesCore.util.errorResponse(e);
     r = { ok: false, error: er.error, message: er.error === 'LOCKED' ? er.message : 'Помилка: ' + errText_(e) };
   }
-  if (r && r.message) say_(title, r.message);
+  // r.log — текст для журналу виконання, коли вікна немає (без імен людей із довідника)
+  if (r && r.message) say_(title, r.message, r.log);
+  if (r && has_(r, 'log')) delete r.log;
   return r;
 }
 function uiOrNull_() {
   try { return SpreadsheetApp.getUi(); } catch (e) { return null; }   // тригер / веб-застосунок: UI немає
 }
-function say_(title, text) {
+function say_(title, text, logText) {
   var ui = uiOrNull_();
   if (ui) {
     try { ui.alert(title, text, ui.ButtonSet.OK); return; } catch (e2) { /* далі — у журнал */ }
   }
-  console.log(title + ': ' + text);
+  console.log(title + ': ' + (logText || text));
 }
 
 /* ------------------------------ дрібні утиліти ------------------------------ */

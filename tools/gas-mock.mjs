@@ -44,14 +44,23 @@
                                  moveColumn(from,to), deleteRows(r,n)
      formulas                  — журнал усіх формул, записаних через API [{sheet,row,col,formula}]
      spreadsheet               — { timeZone(), url, id, cells() } (cells — клітинок у сітці всіх аркушів)
-     spreadsheets()            — інші таблиці (SpreadsheetApp.create): [{id, name, url, timeZone(), cells(),
-                                 sheetNames(), sheet(name)}]
+     spreadsheets()            — інші таблиці (SpreadsheetApp.create і addSpreadsheet): [{id, name, url, timeZone(),
+                                 cells(), sheetNames(), sheet(name), setSheet(name, values), renameSheet(from, to),
+                                 removeSheet(name), setAccess(bool), remove()}]
+     addSpreadsheet(spec)      — ще одна таблиця «на Диску» (напр. довідник персоналу), яку Server.gs відкриває через
+                                 SpreadsheetApp.openById / openByUrl: spec = {id?, name?, tz?, access? (типово true),
+                                 sheets: {назва: [[значення рядків]]}} → той самий обʼєкт, що в spreadsheets().
+                                 Значення записуються як є (рядок «0427» лишається рядком, число — числом, Date — датою).
+                                 setSheet — замінити вміст аркуша (або створити його); setAccess(false) — «немає доступу»;
+                                 remove() — таблицю видалено (openById кидає помилку, як справжній сервіс)
+     spreadsheetById(id)       — таблиця за id (або null)
      webRequest(fn)            — виконати fn як веб-запит (/exec); loadGasProject так обгортає doGet/doPost
      mails, mailQuota(n?), failNextMail(msg)
      triggers()                — [{id, handler, type, atHour, everyDays, everyHours, everyMinutes, tz, …}]
      properties()              — копія Script Properties
      cache                     — { get(k), keys(), clear() }
-     lock                      — { hold(), release(), held(), attempts } — імітація «чужого» блокування
+     lock                      — { hold(kind?), release(kind?), held(kind?), attempts } — імітація «чужого» блокування;
+                                 kind: 'script' (типово) | 'user' | 'document'; attempts — [{kind, method, timeoutMs, granted}]
      clock                     — { now(), set(v), advance(ms), real() }
      ui                        — { enable(b), available(), alerts, menus, toasts, prompts, reply(text, button='OK') }
                                  (reply — відповідь на наступний Ui.prompt; без неї prompt повертає CLOSE)
@@ -77,6 +86,12 @@
        insertSheet / insertRowsAfter / insertColumnsAfter / create понад ліміт кидають помилку, як у Sheets;
      • getService().getUrl(): під час doGet/doPost — …/exec, інакше (меню, тригер) — …/dev, як у новій моделі
        розгортань Apps Script;
+     • блокування (LockService) — одне на виконання для кожного виду: усі обʼєкти getScriptLock() — той самий замок;
+       повторний tryLock у тому ж виконанні вдається одразу, а releaseLock() звільняє його повністю (тож вкладене
+       «взяв — звільнив» відпускає й зовнішнє блокування — як у справжньому Apps Script);
+     • SpreadsheetApp.openById(id) / openByUrl(url) — лише таблиці цього mock (основна, створені create, додані
+       addSpreadsheet); невідомий id → «Document … is missing (perhaps it was deleted, or you don't have read access?)»,
+       таблиця без доступу → «You do not have permission to access the requested document.»;
      • невідомий часовий пояс в Utilities.formatDate/parseDate мовчки стає GMT (як у Java);
      • виклик неіснуючого методу будь-якого обʼєкта mock кидає «… is not implemented in mock» —
        так тести ловлять використання API, якого немає в Apps Script.
@@ -662,7 +677,7 @@ export function createGasMock(options = {}) {
     return sh;
   }
   function makeBook(id, name, tz, sheetNames, rows, cols) {
-    const bk = { id, name, tz, sheets: [], active: null, toasts: [], proxy: null };
+    const bk = { id, name, tz, sheets: [], active: null, toasts: [], proxy: null, access: true, removed: false };
     sheetNames.forEach((n) => { checkCells(bk, (rows || 1000) * (cols || 26)); addSheet(bk, n, undefined, rows, cols); });
     const obj = {
       getId: () => bk.id,
@@ -742,13 +757,28 @@ export function createGasMock(options = {}) {
   });
 
   /* ---------- SpreadsheetApp ---------- */
+  /* чужа таблиця за id — як справжній сервіс: некоректний id, немає такої таблиці (видалено), немає доступу */
+  function openBook(id, method) {
+    if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error('Unexpected error while getting the method or property ' + method + ' on object SpreadsheetApp.');
+    const bk = books.find((x) => x.id === id && !x.removed);      // видалену таблицю могли створити заново з тим самим id
+    if (!bk) throw new Error('Document ' + id + ' is missing (perhaps it was deleted, or you don\'t have read access?)');
+    if (!bk.access) throw new Error('You do not have permission to access the requested document.');
+    return bk.proxy;
+  }
   const SpreadsheetApp = strict('SpreadsheetApp', {
     getActiveSpreadsheet: () => ssProxy,
     getActive: () => ssProxy,
     openById(id) {
-      const bk = books.find((x) => x.id === id);
-      if (!bk) throw new Error('Unexpected error while getting the method or property openById on object SpreadsheetApp.');
-      return bk.proxy;
+      if (typeof id !== 'string') throw sigError('SpreadsheetApp.openById');
+      count('openById');
+      return openBook(id, 'openById');
+    },
+    openByUrl(url) {
+      if (typeof url !== 'string') throw sigError('SpreadsheetApp.openByUrl');
+      const m = /\/spreadsheets\/d\/([A-Za-z0-9_-]+)/.exec(url) || /[?&](?:id|key)=([A-Za-z0-9_-]+)/.exec(url);
+      if (!m) throw new Error('Invalid argument: url');
+      count('openByUrl');
+      return openBook(m[1], 'openByUrl');
     },
     /* нова таблиця на Диску власника (дозвіл spreadsheets); пояс — як у скрипту */
     create(name, rows, columns) {
@@ -768,28 +798,35 @@ export function createGasMock(options = {}) {
   });
 
   /* ---------- LockService ---------- */
-  const lockState = { other: false, held: 0, attempts: [] };
-  function makeLock() {
-    let mine = false;
-    const L = strict('Lock', {
-      tryLock(ms) {
-        checkInt(ms, 'LockService.Lock.tryLock');
-        lockState.attempts.push({ method: 'tryLock', timeoutMs: ms, granted: !lockState.other });
-        if (mine) return true;
-        if (lockState.other) return false;
-        mine = true; lockState.held++;
-        return true;
-      },
-      waitLock(ms) {
-        if (!L.tryLock(ms)) throw new Error('Lock timeout: another process was holding the lock for too long.');
-      },
-      releaseLock() { if (mine) { mine = false; lockState.held--; } },
-      hasLock: () => mine
-    });
-    return L;
+  /* замок кожного виду — один на виконання: усі обʼєкти getScriptLock() ділять стан (mine); other — «чужий» процес */
+  const lockState = { kinds: { script: { other: false, mine: false }, user: { other: false, mine: false }, document: { other: false, mine: false } }, attempts: [] };
+  const lockKind = (kind) => {
+    const k = lockState.kinds[kind === undefined ? 'script' : kind];
+    if (!k) throw new Error('gas-mock: невідомий вид блокування ' + kind);
+    return k;
+  };
+  function makeLock(kind) {
+    const st = lockState.kinds[kind];
+    return () => {
+      const L = strict('Lock', {
+        tryLock(ms) {
+          checkInt(ms, 'LockService.Lock.tryLock');
+          const granted = st.mine || !st.other;
+          lockState.attempts.push({ kind, method: 'tryLock', timeoutMs: ms, granted });
+          if (granted) st.mine = true;
+          return granted;
+        },
+        waitLock(ms) {
+          if (!L.tryLock(ms)) throw new Error('Lock timeout: another process was holding the lock for too long.');
+        },
+        releaseLock() { st.mine = false; },
+        hasLock: () => st.mine
+      });
+      return L;
+    };
   }
   const LockService = strict('LockService', {
-    getScriptLock: makeLock, getDocumentLock: makeLock, getUserLock: makeLock
+    getScriptLock: makeLock('script'), getDocumentLock: makeLock('document'), getUserLock: makeLock('user')
   });
 
   /* ---------- CacheService ---------- */
@@ -1065,6 +1102,49 @@ export function createGasMock(options = {}) {
     return I;
   }
 
+  /* вміст аркуша цілком — значення як є (без перетворення «як при введенні»); аркуша немає — створюється */
+  function fillSheet(bk, name, values) {
+    if (!Array.isArray(values) || !values.every(Array.isArray)) throw new Error('gas-mock: значення аркуша «' + name + '» — масив рядків');
+    let sh = bk.sheets.find((x) => x.name === name);
+    if (!sh) sh = addSheet(bk, name);
+    sh.rows = []; sh.formulas = new Map(); sh.colDirty = true;
+    const width = values.reduce((n, row) => Math.max(n, row.length), 0);
+    if (values.length > sh.maxRows) sh.maxRows = values.length;
+    if (width > sh.maxCols) sh.maxCols = width;
+    values.forEach((row, r) => row.forEach((v, c) => {
+      if (v === null || v === undefined || v === '') return;
+      if (!isDateObj(v) && ['string', 'number', 'boolean'].indexOf(typeof v) < 0) throw new Error('gas-mock: значення клітинки — рядок, число, логічне або Date');
+      sh.put(r + 1, c + 1, isDateObj(v) ? dateIn(bk, v.getTime()) : v);
+    }));
+    return sh;
+  }
+  function bookInspector(bk) {
+    const B = {
+      id: bk.id, name: bk.name, url: bk.proxy.getUrl(), timeZone: () => bk.tz, cells: () => bookCells(bk),
+      sheetNames: () => bk.sheets.map((x) => x.name), sheet: (n) => sheetInspector(n, bk),
+      setSheet(name, values) { fillSheet(bk, String(name), values); return B; },
+      renameSheet(from, to) {
+        const sh = bk.sheets.find((x) => x.name === from);
+        if (!sh) throw new Error('gas-mock: немає аркуша «' + from + '»');
+        if (bk.sheets.some((x) => x !== sh && x.name === to)) throw new Error('gas-mock: аркуш «' + to + '» уже є');
+        sh.name = String(to);
+        return B;
+      },
+      removeSheet(name) {
+        const i = bk.sheets.findIndex((x) => x.name === name);
+        if (i < 0) throw new Error('gas-mock: немає аркуша «' + name + '»');
+        if (bk.sheets.length === 1) throw new Error('gas-mock: останній аркуш таблиці видалити не можна');
+        const [sh] = bk.sheets.splice(i, 1);
+        if (bk.active === sh) bk.active = bk.sheets[0];
+        return B;
+      },
+      setAccess(ok) { bk.access = !!ok; return B; },
+      access: () => bk.access,
+      remove() { if (bk === book) throw new Error('gas-mock: основну таблицю видалити не можна'); bk.removed = true; }
+    };
+    return B;
+  }
+
   const inspect = {
     calls,
     resetCalls() { Object.keys(calls).forEach((k) => delete calls[k]); },
@@ -1072,10 +1152,18 @@ export function createGasMock(options = {}) {
     sheet: sheetInspector,
     formulas: formulaLog,
     spreadsheet: { timeZone: () => book.tz, url: ssProxy.getUrl(), id: book.id, toasts: book.toasts, cells: () => bookCells(book) },
-    spreadsheets: () => books.filter((bk) => bk !== book).map((bk) => ({
-      id: bk.id, name: bk.name, url: bk.proxy.getUrl(), timeZone: () => bk.tz, cells: () => bookCells(bk),
-      sheetNames: () => bk.sheets.map((x) => x.name), sheet: (n) => sheetInspector(n, bk)
-    })),
+    spreadsheets: () => books.filter((bk) => bk !== book && !bk.removed).map(bookInspector),
+    spreadsheetById(id) { const bk = books.find((x) => x.id === id && !x.removed); return bk ? bookInspector(bk) : null; },
+    addSpreadsheet(spec = {}) {
+      const id = spec.id === undefined ? '1MOCKbook' + (++bookSeq) : String(spec.id);
+      if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error('gas-mock: некоректний id таблиці: ' + id);
+      if (books.some((b) => b.id === id && !b.removed)) throw new Error('gas-mock: таблиця з таким id уже є: ' + id);
+      const names = Object.keys(spec.sheets || {});
+      const bk = makeBook(id, spec.name === undefined ? 'Таблиця (mock)' : String(spec.name), spec.tz || scriptTz, names.length ? names : ['Аркуш1']);
+      bk.access = spec.access !== false;
+      names.forEach((n) => fillSheet(bk, n, spec.sheets[n]));
+      return bookInspector(bk);
+    },
     webRequest(fn) { webDepth++; try { return fn(); } finally { webDepth--; } },
     mails,
     mailQuota(n) { if (n !== undefined) quota = n; return quota; },
@@ -1088,9 +1176,9 @@ export function createGasMock(options = {}) {
       clear: () => cacheMap.clear()
     },
     lock: {
-      hold() { lockState.other = true; },
-      release() { lockState.other = false; },
-      held: () => lockState.held > 0,
+      hold(kind) { lockKind(kind).other = true; },
+      release(kind) { lockKind(kind).other = false; },
+      held: (kind) => (kind === undefined ? Object.values(lockState.kinds).some((k) => k.mine) : lockKind(kind).mine),
       attempts: lockState.attempts
     },
     clock: {
