@@ -143,7 +143,9 @@
 }
 
 /* ---------- KPI ---------- */
-.m-kpis{display:grid;gap:12px;grid-template-columns:repeat(6,minmax(0,1fr))}
+/* сім плиток: 4 + 3 (остання — удвічі ширша); на вужчих — 3 і 2 в ряд, остання плитка неповного ряду — на всю ширину */
+.m-kpis{display:grid;gap:12px;grid-template-columns:repeat(4,minmax(0,1fr))}
+.m-kpis > :last-child:nth-child(4n+3){grid-column:span 2}
 .m-kpi{
   --kt:var(--line-strong);
   position:relative;display:flex;flex-direction:column;gap:4px;min-width:0;padding:12px 12px 12px 16px;overflow:hidden;
@@ -443,14 +445,51 @@ a.m-kpi:hover{border-color:var(--line-strong);background:var(--panel-2)}
 .m-dg-frame{display:block;width:100%;height:560px;margin-top:14px;border:1px solid var(--line);border-radius:var(--r);background:#fff}
 .m-nt .m-tw{border:0}
 
+/* ---------- персонал: режим довідника, доступ, підсумок оновлення ---------- */
+.m-sref{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;margin-bottom:14px}
+.m-sref > .ic{margin:0;flex:0 0 auto}
+.m-sref-t{flex:1 1 320px;min-width:0}
+.m-sref-t p{margin:4px 0 0;color:var(--muted)}
+.m-sref-when{color:var(--muted);white-space:nowrap}
+.m-sref > .btn{flex:0 0 auto}
+.m-sync{display:flex;gap:10px;align-items:flex-start;margin-bottom:14px}
+.m-sync > .ic{margin:2px 0 0;flex:0 0 auto}
+.m-sync > div,.m-sync > span{min-width:0;overflow-wrap:anywhere}
+.m-sync-h{margin:8px 0 4px;font-weight:600}
+.m-sync-issues{margin:0;padding-left:20px;font-size:15px}
+.m-roles{font-family:var(--f-mono);font-size:13.5px;color:var(--muted);overflow-wrap:break-word}
+.m-acc{display:inline-flex;flex-wrap:wrap;gap:4px 6px}
+.m-acc .badge{min-height:26px;padding:2px 8px;font-size:13px}
+.m-st-edit{display:inline-flex;align-items:center;gap:8px}
+.m-st-edit .ic{flex:0 0 auto;color:var(--dim)}
+.m-sref-kv{margin-bottom:16px}
+.m-void-by{white-space:nowrap}
+.m-ja{white-space:nowrap}
+th.m-ja{white-space:normal;width:136px;min-width:120px}
+.m-ja small{white-space:normal}
+.m-ja .auth-lock{vertical-align:-3px}
+
+/* ---------- налаштування: персонал і вхід ---------- */
+.m-set-intro{display:flex;gap:10px;align-items:flex-start;margin-bottom:16px}
+.m-set-intro > .ic{margin:2px 0 0;flex:0 0 auto}
+.m-set-intro p{margin:0 0 8px}
+.m-set-intro p:last-child{margin-bottom:0;color:var(--muted)}
+.m-src{min-width:0}
+.m-src > .field{margin-bottom:10px}
+.m-src-act{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;margin-bottom:16px}
+.m-src-st{display:inline-flex;align-items:center;gap:6px;font-size:15px;min-width:0}
+.m-src-st[data-src-state="ref"] > .ic{color:var(--ok);flex:0 0 auto}
+.m-src-res:empty{display:none}
+.m-src-res .m-sync{margin-bottom:16px}
+
 /* ---------- адаптивність ---------- */
-@media (max-width:1280px){
-  .m-kpis{grid-template-columns:repeat(3,minmax(0,1fr))}
-}
 @media (max-width:1180px){
   .m-set-grid{grid-template-columns:1fr}
 }
 @media (max-width:1000px){
+  .m-kpis{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .m-kpis > :last-child:nth-child(4n+3){grid-column:auto}
+  .m-kpis > :last-child:nth-child(3n+1){grid-column:1 / -1}
   .m-shell{display:block}
   .m-nav{
     position:sticky;top:var(--topbar);z-index:30;flex-direction:row;gap:6px;overflow-x:auto;
@@ -481,6 +520,8 @@ a.m-kpi:hover{border-color:var(--line-strong);background:var(--panel-2)}
   .m-yr{min-width:760px}
   .m-yr .m-yr-r{width:150px;padding:6px 8px}
   .m-kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .m-kpis > :last-child:nth-child(3n+1){grid-column:auto}
+  .m-kpis > :last-child:nth-child(odd){grid-column:1 / -1}
   .m-kpi{padding:10px 10px 10px 14px}
   .m-kpi-l{font-size:11.5px;letter-spacing:.06em}
   .m-bar .seg{display:flex;width:100%}
@@ -530,5 +571,7 @@ a.m-kpi:hover{border-color:var(--line-strong);background:var(--panel-2)}
   .m-due{padding:8px 10px 8px 14px;gap:6px}
   .m-due-tt h3{font-size:12pt}
   .m-kpis{grid-template-columns:repeat(3,1fr)}
+  .m-kpis > :last-child:nth-child(4n+3){grid-column:auto}
+  .m-kpis > :last-child:nth-child(3n+1){grid-column:1 / -1}
   @page{margin:12mm}
 }

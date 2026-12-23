@@ -171,6 +171,10 @@ img,svg{vertical-align:middle}
 .tb-op .ic{color:var(--muted)}
 .tb-op.none{border-style:dashed;color:var(--muted)}
 .tb-op.set{border-color:var(--accent-line)}
+/* підтвердження особи оператора: замок — вхід із PIN; крапка — PIN не перевірено (офлайн) або вхід не підтверджено */
+.tb-op .tb-op-lock{color:var(--ok);flex:0 0 auto}
+.tb-op .tb-op-dot{width:10px;height:10px;border-radius:50%;background:var(--warn);box-shadow:0 0 0 3px var(--warn-soft);flex:0 0 auto}
+.tb-op.lv-offline,.tb-op.lv-unverified{border-color:var(--warn)}
 body.no-config .tb-net,body.no-config .tb-op,body.no-config #tbMenu{display:none}
 
 /* ================= БАНЕРИ ================= */
@@ -676,13 +680,33 @@ table.tbl tr.tbl-empty td{text-align:center;color:var(--dim);padding:28px}
 .op-tx{flex:1;min-width:0;display:flex;flex-direction:column}
 .op-tx b{font-size:18px;font-weight:600;line-height:1.2;overflow-wrap:anywhere}
 .op-tx small{font-size:14px;color:var(--muted)}
-.op-lock{color:var(--dim)}
-.op-other{
-  display:flex;align-items:center;justify-content:center;gap:10px;width:100%;min-height:64px;margin-top:18px;
-  border:1px dashed var(--line-strong);border-radius:var(--r-lg);background:transparent;color:var(--ink);font-size:17px;
+.op-lock{display:inline-flex;color:var(--dim);flex:0 0 auto}
+.op-btn.is-off{border-style:dashed;color:var(--muted)}
+.op-btn.is-off .op-av{color:var(--dim)}
+.op-pick .op-grid + .section-title{margin-top:22px}
+.op-pick > .section-title:first-child{margin-top:0}
+.op-pick-empty{display:flex;flex-direction:column;align-items:center;gap:14px;padding:18px 8px 6px;text-align:center;color:var(--muted)}
+.op-pick-empty > .ic{color:var(--dim)}
+.op-pick-empty p{margin:0;max-width:520px;font-size:17px;line-height:1.45}
+/* позначка підтвердження особи в записах (Operator.authBadge): замок — вхід із PIN; бейдж — усе, що не PIN */
+.auth-lock{display:inline-flex;align-items:center;gap:5px;color:var(--ok);font-size:14px;font-weight:600;white-space:nowrap;vertical-align:middle}
+.auth-lock .auth-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.badge.auth-badge{min-height:26px;padding:2px 8px;font-size:13px;vertical-align:middle}
+
+/* ================= ВХІД ДЛЯ КЕРІВНИЦТВА ================= */
+.adm-pick .adm-text{margin:0 0 10px;color:var(--ink);font-weight:600}
+.adm-pick .adm-lead{margin:0 0 14px;color:var(--muted)}
+.adm-pick .op-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr))}
+.adm-pick .adm-demo{margin:12px 0 0;font-size:15px;color:var(--muted)}
+.adm-alt{margin-top:20px;padding-top:16px;border-top:1px solid var(--line)}
+.adm-emergency{
+  display:inline-flex;align-items:center;gap:10px;min-height:var(--tap);padding:0 14px;margin-left:-14px;
+  border:0;border-radius:var(--r);background:transparent;color:var(--accent);font-size:16.5px;font-weight:600;text-align:left;
+  text-decoration:underline;text-decoration-color:var(--accent-line);text-underline-offset:4px;touch-action:manipulation;
 }
-.op-other:hover{background:var(--hover);border-color:var(--muted)}
-.op-other small{color:var(--muted);font-size:14.5px}
+.adm-emergency:hover{background:var(--hover)}
+.adm-emergency .ic{flex:0 0 auto}
+.adm-note{margin:4px 0 0;font-size:14.5px;line-height:1.45;color:var(--dim)}
 
 /* ================= ЕКРАНИ-ЗАГЛУШКИ ================= */
 .wip{max-width:720px;margin:24px auto;padding:28px;border:1px dashed var(--line-strong);border-radius:var(--r-lg);text-align:center;color:var(--muted)}
