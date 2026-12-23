@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createGasMock, loadGasProject } from '../tools/gas-mock.mjs';
+import { REF_DEMO, refDemoSheets, startDevServer } from '../tools/dev-server.mjs';
 import LinesCore from './load-core.mjs';
 
 const { SCHEMA, TABLES, LABELS } = LinesCore;
@@ -59,6 +60,96 @@ function configure(P) {
 const START_OK = [{ item_id: 'I1', value: 'ok' }, { item_id: 'I2', value: '6,2' }];
 function wrongPin(pin, i) { return String((Number(pin) + i + 1) % 1e6).padStart(6, '0'); }
 
+/* ------------------------------------------------------------------ довідник персоналу (усі люди вигадані) */
+
+const REF = REF_DEMO;
+const refPerson = (id) => REF.people.find((x) => x.id === id);
+const REF_PINS = REF.people.filter((x) => x.pin).map((x) => x.pin);
+const isDateV = (v) => Object.prototype.toString.call(v) === '[object Date]';
+const setting = (P, key) => { const r = P.row('settings', key); return r ? r['Значення'] : undefined; };
+/* вигаданий довідник у mock-таблицях проєкту (ще не підключений) */
+function addRef(P, o = {}) {
+  return P.I.addSpreadsheet({ id: o.id || REF.id, name: 'Довідник персоналу (тест)', sheets: o.sheets || refDemoSheets(o.people, o.positions) });
+}
+/* проєкт після setup із підключеним довідником (settings_save з аварійним PIN власника) */
+function refReady(opts) {
+  const P = ready(opts);
+  P.ref = addRef(P);
+  P.sync = P.ok(P.admin('settings_save', { values: { staff_source: REF.url } })).staff_sync;
+  return P;
+}
+/* змінити людей вигаданого довідника: patch = {emp_id: {поле: значення}}, add — нові люди, remove — прибрати рядки */
+function editRef(P, patch = {}, add = [], remove = []) {
+  const cur = P.people || REF.people.map((x) => ({ ...x }));
+  P.people = cur.filter((x) => !remove.includes(x.id)).map((x) => (patch[x.id] ? { ...x, ...patch[x.id] } : x)).concat(add);
+  const v = refDemoSheets(P.people, P.positions || REF.positions);
+  for (const n of Object.keys(v)) P.ref.setSheet(n, v[n]);
+}
+const login = (P, id, pin, device) => P.call('login', pin === undefined ? { staff_id: id } : { staff_id: id, pin }, device);
+const tokenOf = (P, id, device) => P.ok(login(P, id, refPerson(id).pin, device)).token;
+/* запит з особистим токеном (без аварійного PIN) */
+const as = (P, tok, action, params = {}, device = 'Планшет майстра') => P.post({ action, token: P.token, device, op_token: tok, ...params });
+const staffCells = (P) => JSON.stringify(P.sheet('staff').values());
+/* PIN як окреме число в тексті (не частина довшого числа) */
+const pinInText = (text, pin) => new RegExp('(^|\\D)' + pin + '(\\D|$)').test(text);
+const isProse = (s) => /[^\x00-\x7F]|\s/.test(s);
+/* усі ключі та прості значення всередині відповіді. Лічильники «підтвердження особи» у звітах ({pin: 3, none: 1, …} —
+   скільки записів зроблено з PIN) — це кількість, а не PIN: їхній ключ «pin» записуємо окремо */
+const AUTH_KEYS = Object.keys(LABELS.auth).sort().join();
+function deep(x, acc = { keys: new Set(), vals: [] }) {
+  if (Array.isArray(x)) x.forEach((v) => deep(v, acc));
+  else if (x && typeof x === 'object') {
+    const counters = Object.keys(x).sort().join() === AUTH_KEYS && Object.values(x).every((v) => typeof v === 'number');
+    for (const [k, v] of Object.entries(x)) { acc.keys.add(counters && k === 'pin' ? 'pin (лічильник)' : k); deep(v, acc); }
+  } else if (x !== null && x !== undefined) acc.vals.push(String(x));
+  return acc;
+}
+const pinHashes = (P) => { const ST = P.sheet('staff'), c = ST.col('PIN (хеш)'); return c ? ST.values().slice(1).map((r) => r[c - 1]).filter(Boolean) : []; };
+/* у відповіді / тексті немає: хешів PIN, самих PIN, «чутливих» значень довідника, секрету підпису */
+function assertNoSecrets(P, text, what, pins = REF_PINS) {
+  const secret = P.I.properties().AUTH_SECRET;
+  assert.ok(!REF.sentinel.test(text), what + ': «чутливе» значення довідника');
+  if (secret) assert.ok(!text.includes(secret), what + ': секрет підпису');
+  for (const h of pinHashes(P)) assert.ok(!text.includes(h), what + ': хеш PIN');
+  for (const pin of pins) assert.ok(!pinInText(text, pin), what + ': PIN ' + pin);
+}
+function assertClean(P, res, what, pins = REF_PINS) {
+  const d = deep(res), secret = P.I.properties().AUTH_SECRET, hashes = pinHashes(P);
+  for (const k of ['pin', 'pin_hash', '_ref', 'secret', 'AUTH_SECRET']) assert.ok(!d.keys.has(k), what + ': ключ ' + k);
+  for (const v of d.vals) {
+    assert.ok(!REF.sentinel.test(v), what + ': «чутливе» значення довідника');
+    assert.ok(!secret || !v.includes(secret), what + ': секрет підпису');
+    assert.ok(!hashes.some((h) => v.includes(h)), what + ': хеш PIN');
+    for (const pin of pins) {
+      assert.notEqual(v.trim(), pin, what + ': PIN');
+      if (isProse(v)) assert.ok(!pinInText(v, pin), what + ': PIN у тексті «' + v.slice(0, 80) + '»');
+    }
+  }
+  return d;
+}
+/* кожна клітинка таблиці застосунку: без PIN, без «чутливих» значень, без секрету; хеші PIN — лише в «PIN (хеш)» */
+function assertCellsClean(P, pins = REF_PINS) {
+  const secret = P.I.properties().AUTH_SECRET, staffSheet = SCHEMA.staff.sheet;
+  const hc = P.sheet('staff').col('PIN (хеш)'), hashes = pinHashes(P);
+  let cells = 0;
+  for (const name of P.I.sheetNames()) {
+    P.I.sheet(name).values().forEach((row, ri) => row.forEach((v, ci) => {
+      if (v === '' || v === null || v === undefined) return;
+      cells++;
+      const s = isDateV(v) ? v.toISOString() : String(v), at = name + '!R' + (ri + 1) + 'C' + (ci + 1);
+      assert.ok(!REF.sentinel.test(s), at + ': «чутливе» значення довідника');
+      assert.ok(!s.includes(secret), at + ': секрет підпису');
+      if (name === staffSheet && ci + 1 === hc && ri > 0) { assert.match(s, /^[0-9a-f]{64}$/, at); return; }
+      assert.ok(!hashes.some((h) => s.includes(h)), at + ': хеш PIN поза стовпцем «PIN (хеш)»');
+      for (const pin of pins) {
+        assert.notEqual(s.trim(), pin, at + ': PIN');
+        if (isProse(s)) assert.ok(!pinInText(s, pin), at + ': PIN у тексті');
+      }
+    }));
+  }
+  return { cells, hashes };
+}
+
 /* ================================================================== gas-mock */
 
 describe('gas-mock: семантика Apps Script', () => {
@@ -76,7 +167,7 @@ describe('gas-mock: семантика Apps Script', () => {
     assert.throws(() => sh.getRange(1, 1, 1, 2).setValues([[1]]), /number of columns/);
     assert.deepEqual(sh.getRange(1, 1, 1, 2).getValues(), [['', '']]);
     assert.throws(() => sh.appendRow(['x']), /not implemented in mock/);
-    assert.throws(() => g.SpreadsheetApp.openByUrl('x'), /not implemented in mock/);
+    assert.throws(() => g.SpreadsheetApp.getActiveSheet(), /not implemented in mock/);
     assert.throws(() => g.SpreadsheetApp.getUi(), /Cannot call SpreadsheetApp.getUi\(\)/);
     sh.insertRowsAfter(1000, 5);
     assert.equal(sh.getMaxRows(), 1005);
@@ -210,11 +301,22 @@ describe('setup()', () => {
       });
     }
     assert.equal(P.sheet('events').noteAt(1, 1).includes('анулюйте'), true);
-    assert.match(P.sheet('staff').noteAt(1, P.sheet('staff').col('PIN')), /хеш/);
-    // налаштування: усі несервісні ключі + sheet_url, з описом
+    // PIN: на планшети не передається ні він, ні хеш; хеш PIN із довідника — окремий службовий стовпець
+    const stf = P.sheet('staff');
+    assert.match(stf.noteAt(1, stf.col('PIN')), /Звичайний текст/);
+    assert.match(stf.noteAt(1, stf.col('PIN')), /на планшети він не передається/);
+    assert.doesNotMatch(stf.noteAt(1, stf.col('PIN')), /передається лише його хеш/);
+    assert.match(stf.noteAt(1, stf.col('PIN (хеш)')), /ключований хеш PIN/);
+    assert.equal(stf.styleAt(1, stf.col('PIN (хеш)'), 'background'), '#d9d9d9');
+    assert.equal(stf.formatAt(2, stf.col('PIN (хеш)')), '@');
+    assert.equal(stf.noteAt(1, stf.col('ID')) || '', '', 'ручний режим — без примітки про довідник');
+    // налаштування: усі несервісні ключі + sheet_url, з описом (службові staff_synced_at / staff_sync_note зʼявляються
+    // після першої синхронізації з довідником)
     const st = P.rows('settings');
     const keys = st.map((x) => x['Параметр']);
-    assert.deepEqual(keys, LinesCore.SETTINGS_META.map((m) => m.key));
+    assert.deepEqual(keys, [...LinesCore.SETTINGS_META.filter((m) => !m.service).map((m) => m.key), 'sheet_url']);
+    assert.ok(keys.includes('staff_source') && keys.includes('roles_admin') && keys.includes('pin_policy'));
+    assert.equal(P.row('settings', 'staff_source')['Значення'], '', 'довідник не підключено — ручний режим');
     assert.ok(st.every((x) => x['Опис']));
     assert.equal(P.row('settings', 'digest_hour')['Значення'], '7', 'число як текст (апостроф)');
     assert.equal(P.row('settings', 'instant_due')['Значення'], 'так');
@@ -248,7 +350,9 @@ describe('setup()', () => {
     assert.equal(P.token, token);
     assert.equal(P.pin, pin);
     assert.equal(P.I.triggers().length, 2);
-    assert.equal(P.rows('settings').length, LinesCore.SETTINGS_META.length);
+    assert.equal(P.rows('settings').length, LinesCore.SETTINGS_META.filter((m) => !m.service).length + 1);
+    assert.equal(r.roles_copied, 0);
+    assert.equal(r.staff_sync, null);
     assert.equal(P.row('settings', 'company')['Значення'], 'ТОВ «Смак»');
     assert.ok(P.rows('settings')[2]['Опис'], 'порожній опис доповнено');
     TABLES.forEach((t) => assert.equal(P.sheet(t).header().length, SCHEMA[t].cols.length, t));
@@ -297,9 +401,11 @@ describe('setup()', () => {
     const m = P.I.ui.menus[0];
     assert.equal(m.caption, 'Облік ліній');
     const items = m.items.filter((x) => !x.separator);
-    assert.deepEqual(items.map((x) => x.caption), ['Початкове налаштування', 'Заповнити демо-даними', 'Надіслати звіт зараз',
+    assert.deepEqual(items.map((x) => x.caption), ['Початкове налаштування', 'Заповнити демо-даними',
+      'Підключити довідник персоналу', 'Оновити персонал з довідника', 'Надіслати звіт зараз',
       'Перевірити строки ТО зараз', 'Оновити «План ППР»', 'Перерахувати мотогодини', 'Архівувати старі чек-листи',
       'Вказати адресу веб-застосунку (/exec)', 'Показати токен і PIN']);
+    assert.deepEqual(items.filter((x) => /довідник/.test(x.caption)).map((x) => x.fn), ['connectStaffRef', 'syncStaffNow']);
     items.forEach((x) => assert.equal(typeof P.G[x.fn], 'function', x.fn));
     P.G.setup();
     assert.equal(P.I.ui.alerts[0].title, 'Початкове налаштування');
@@ -363,7 +469,8 @@ describe('HTTP: doGet / doPost, токен', () => {
     assert.deepEqual(P.post({ action: 'ping', token: 'wrong' }), { ok: true, version: LinesCore.VERSION });
     const r = P.ok(P.call('ping'));
     assert.equal(r.company, 'Foodline Production');
-    assert.equal(r.server, '1.1.0');
+    assert.equal(r.server, '1.2.0');
+    assert.equal(LinesCore.VERSION, '1.2.0');
     assert.equal(r.now, new Date(NOW).toISOString());
   });
 
@@ -701,16 +808,23 @@ describe('правки керівника прямо в таблиці', () => {
     // керівник вводить PIN прямо в таблиці
     ST.type(2, pc, '0427');
     assert.equal(ST.cell(2, pc), '0427');
+    // PIN перевіряє сервер (login): планшет знає лише, що PIN є (has_pin) — ні PIN, ні хеш йому не передаються
     let b = P.ok(P.admin('bootstrap'));
-    assert.equal(b.staff.find((s) => s.id === 'S1').pin_hash, LinesCore.pinHash('S1', '0427'));
+    const s1 = b.staff.find((s) => s.id === 'S1');
+    assert.equal(s1.has_pin, true);
+    assert.equal('pin' in s1 || 'pin_hash' in s1, false);
+    assert.equal(P.ok(P.call('login', { staff_id: 'S1', pin: '0427' })).level, 'pin', 'нуль на початку збережено');
+    assert.equal(P.call('login', { staff_id: 'S1', pin: '427' }).error, 'BAD_PIN');
     // PIN із застосунку: новий і змінений — без апострофа (у клітинці '@' він зберігся б буквально)
     P.save('staff', { id: 'S2', name: 'Іван Петренко', role: 'operator', pin: '0042' });
     P.save('staff', { id: 'S1', pin: '0099' });
     assert.equal(P.row('staff', 'S2').PIN, '0042');
     assert.equal(P.row('staff', 'S1').PIN, '0099');
     b = P.ok(P.call('bootstrap'));
-    assert.equal(b.staff.find((s) => s.id === 'S2').pin_hash, LinesCore.pinHash('S2', '0042'));
-    assert.equal(b.staff.find((s) => s.id === 'S1').pin_hash, LinesCore.pinHash('S1', '0099'));
+    assert.equal(b.staff.find((s) => s.id === 'S2').has_pin, true);
+    assert.equal(P.ok(P.call('login', { staff_id: 'S2', pin: '0042' })).level, 'pin');
+    assert.equal(P.ok(P.call('login', { staff_id: 'S1', pin: '0099' })).level, 'pin');
+    assert.equal(P.call('login', { staff_id: 'S1', pin: '0427' }).error, 'BAD_PIN', 'старий PIN уже не діє');
     // формат стовпця хтось змінив (або аркуш зі старої версії) — запис із застосунку все одно текстом
     P.store().sheet_('staff').getRange(2, pc, ST.maxRows - 1, 1).setNumberFormat('0');
     P.save('staff', { id: 'S3', name: 'Марія Шевчук', role: 'operator', pin: '0007' });
@@ -936,8 +1050,8 @@ describe('задачі за розкладом', () => {
     // setup перевіряє тих самих отримувачів, що й щоденний звіт (без побудови звіту)
     const digestTo = () => {
       const st = P.store(), app = P.G.LinesCore.createApp(st, P.G.gasEnv_());
-      const to = J(P.G.digestTo_(st, app.settings()));
-      assert.equal(to.length > 0, J(app.buildDigest()).to.length > 0, 'digestTo_ = buildDigest().to: ' + to.join(', '));
+      const to = J(P.G.digestTo_(app));
+      assert.deepEqual(to, J(app.buildDigest()).to, 'digestTo_ = buildDigest().to (app.recipients): ' + to.join(', '));
       return to;
     };
     let r = J(P.G.setup());
@@ -1785,17 +1899,34 @@ describe('блокування (LockService)', () => {
 /* ================================================================== вихідний код */
 
 describe('Server.gs: вихідний код', () => {
-  test('верхній рівень — лише var / function (і методи SheetStore); немає openById і неіснуючих сервісів', () => {
+  test('верхній рівень — лише var / function (і методи SheetStore); чужу таблицю відкриває лише readStaffRef_; немає неіснуючих сервісів', () => {
     const code = SERVER_SRC.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"\\])\/\/.*$/gm, '$1');
     const top = code.split('\n').filter((l) => /^\S/.test(l) && !/^(var |function |SheetStore\.prototype\.\w+ = function|\}|\s*$)/.test(l));
     assert.deepEqual(top, []);
     // верхній рівень не звертається до LinesCore (порядок файлів Core.gs / Server.gs не важливий)
     assert.ok(!code.split('\n').some((l) => /^var .*LinesCore/.test(l)));
-    assert.ok(!/openById|UrlFetchApp|HtmlService|DriveApp|GmailApp|Session\.getActiveUser/.test(code));
+    assert.ok(!/UrlFetchApp|HtmlService|DriveApp|GmailApp|Session\.getActiveUser/.test(code));
     assert.ok(!/\?\.|\?\?/.test(code), 'без optional chaining / nullish');
+    // довідник персоналу: єдине відкриття чужої таблиці — openById у readStaffRef_ (і лише читання: getValues)
+    assert.deepEqual(code.match(/SpreadsheetApp\.open\w*\(/g), ['SpreadsheetApp.openById(']);
+    const fn = (name) => {
+      const at = code.indexOf('\nfunction ' + name + '(');
+      assert.ok(at >= 0, name);
+      return code.slice(at, code.indexOf('\n}\n', at));
+    };
+    const reader = fn('readStaffRef_');
+    assert.ok(reader.includes('SpreadsheetApp.openById('));
+    assert.doesNotMatch(reader, /setValue|setValues|clear|deleteRow|insertSheet|appendRow|setNote/);
+    // рядки довідника ніде не логуються й не повертаються: у readStaffRef_ у журнал іде лише текст помилки
+    assert.deepEqual(reader.match(/console\.\w+\([^\n]*/g), ["console.warn('Довідник персоналу не відкрито: ' + why);"]);
+    // секрет підпису не потрапляє ні в журнал, ні у вікна, ні у відповіді: змінна з ним згадується лише в authSecret_ / gasEnv_
+    assert.doesNotMatch(fn('showSecrets'), /AUTH_SECRET|authSecret_|secret\b/);
+    for (const line of code.split('\n')) {
+      if (/console\.|say_\(|alert\(/.test(line)) assert.doesNotMatch(line, /\bsecret\b|authSecret_\(|\.pin\b|req\.pin|_ref\b/, line.trim());
+    }
   });
 
-  test('appsscript.json: пояс, V8, веб-застосунок, дозволи (spreadsheets — для таблиці-архіву)', () => {
+  test('appsscript.json: пояс, V8, веб-застосунок, дозволи (spreadsheets — таблиця-архів і читання довідника персоналу)', () => {
     const m = JSON.parse(readFileSync(fileURLToPath(new URL('../apps-script/appsscript.json', import.meta.url)), 'utf8'));
     assert.equal(m.timeZone, 'Europe/Kyiv');
     assert.equal(m.runtimeVersion, 'V8');
@@ -1807,9 +1938,11 @@ describe('Server.gs: вихідний код', () => {
       'https://www.googleapis.com/auth/script.send_mail',
       'https://www.googleapis.com/auth/spreadsheets'
     ]);
-    // SpreadsheetApp.create — лише в архівуванні (з меню); чужі таблиці не відкриваються
+    // SpreadsheetApp.create — лише в архівуванні (з меню); чужа таблиця відкривається лише для читання довідника
+    // (той самий дозвіл spreadsheets — маніфест від версії 1.1 не змінився)
     const code = SERVER_SRC.replace(/\/\*[\s\S]*?\*\//g, '');
     assert.deepEqual(code.match(/SpreadsheetApp\.create\(/g), ['SpreadsheetApp.create(']);
+    assert.deepEqual(code.match(/SpreadsheetApp\.openBy\w+\(/g), ['SpreadsheetApp.openById(']);
   });
 });
 
@@ -1906,6 +2039,1997 @@ describe('рецензія 4: звіт, відлік рядків із табл�
     const app = readFileSync(fileURLToPath(new URL('../assets/app.js', import.meta.url)), 'utf8');
     for (const s of ['Google-таблиця підприємства', 'Адреса веб-застосунку (/exec)', 'Токен доступу', 'Перевірити зв’язок']) {
       assert.ok(app.includes(s), 'у майстрі є «' + s + '»');
+    }
+  });
+});
+
+/* ================================================================== v1.2: gas-mock — кілька таблиць, блокування */
+
+describe('gas-mock: інші таблиці (openById / openByUrl) і блокування одного виконання', () => {
+  test('addSpreadsheet → openById / openByUrl; значення як є; правки; невідомий id, без доступу, видалено — помилки як у справжнього сервісу', () => {
+    const { globals: g, inspect: I } = createGasMock({ now: NOW });
+    const when = new Date('2026-01-02T10:00:00Z');
+    const book = I.addSpreadsheet({ id: 'BOOK_one-1', name: 'Довідник (тест)', sheets: { People: [['emp_id', 'PIN', 'Дата'], ['E-1', '0427', when], ['E-2', 2468, '']], Other: [['x']] } });
+    assert.equal(book.id, 'BOOK_one-1');
+    assert.equal(book.url, 'https://docs.google.com/spreadsheets/d/BOOK_one-1/edit');
+    assert.deepEqual(book.sheetNames(), ['People', 'Other']);
+    assert.equal(book.access(), true);
+    const ss = g.SpreadsheetApp.openById('BOOK_one-1');
+    assert.equal(ss.getId(), 'BOOK_one-1');
+    assert.equal(ss.getName(), 'Довідник (тест)');
+    assert.notEqual(ss.getId(), g.SpreadsheetApp.getActiveSpreadsheet().getId(), 'це не основна таблиця');
+    const v = ss.getSheetByName('People').getDataRange().getValues();
+    assert.equal(v.length, 3);
+    assert.equal(v[1][1], '0427', 'рядок лишається рядком (нуль на початку)');
+    assert.equal(v[2][1], 2468, 'число — числом');
+    assert.equal(v[1][2].toISOString(), when.toISOString(), 'дата — датою');
+    assert.equal(v[2][2], '');
+    assert.equal(ss.getSheetByName('Немає такого'), null);
+    assert.equal(I.calls.openById, 1);
+    // openByUrl: посилання з /d/<id>, старе ?key=
+    assert.equal(g.SpreadsheetApp.openByUrl(book.url + '#gid=0').getId(), 'BOOK_one-1');
+    assert.equal(g.SpreadsheetApp.openByUrl('https://docs.google.com/spreadsheets/ccc?key=BOOK_one-1').getId(), 'BOOK_one-1');
+    assert.throws(() => g.SpreadsheetApp.openByUrl('https://example.com/not-a-sheet'), /Invalid argument: url/);
+    assert.equal(I.calls.openByUrl, 2);
+    // основна таблиця — теж за id
+    assert.equal(g.SpreadsheetApp.openById(I.spreadsheet.id).getId(), I.spreadsheet.id);
+    // помилки справжнього сервісу
+    assert.throws(() => g.SpreadsheetApp.openById('NO_SUCH_BOOK'), /Document NO_SUCH_BOOK is missing \(perhaps it was deleted, or you don't have read access\?\)/);
+    assert.throws(() => g.SpreadsheetApp.openById('це не id'), /Unexpected error while getting the method or property openById on object SpreadsheetApp/);
+    assert.throws(() => g.SpreadsheetApp.openById(42), /don't match the method signature|signature/i);
+    book.setAccess(false);
+    assert.throws(() => g.SpreadsheetApp.openById('BOOK_one-1'), /You do not have permission to access the requested document/);
+    assert.throws(() => g.SpreadsheetApp.openByUrl(book.url), /You do not have permission/);
+    book.setAccess(true);
+    // правки «власника довідника»: вміст аркуша, перейменування, видалення аркуша
+    book.setSheet('People', [['emp_id'], ['E-9']]);
+    assert.deepEqual(J(g.SpreadsheetApp.openById('BOOK_one-1').getSheetByName('People').getDataRange().getValues()), [['emp_id'], ['E-9']]);
+    book.setSheet('Новий', [['a', 'b']]);
+    book.renameSheet('People', 'Люди');
+    assert.deepEqual(book.sheetNames(), ['Люди', 'Other', 'Новий']);
+    assert.equal(ss.getSheetByName('People'), null);
+    assert.equal(ss.getSheetByName('Люди').getLastRow(), 2);
+    book.removeSheet('Other');
+    assert.deepEqual(book.sheetNames(), ['Люди', 'Новий']);
+    assert.throws(() => book.removeSheet('Other'), /немає аркуша/);
+    assert.throws(() => book.setSheet('Зламаний', [[{ a: 1 }]]), /рядок, число, логічне або Date/);
+    // перелік і пошук
+    assert.deepEqual(I.spreadsheets().map((b) => b.id), ['BOOK_one-1']);
+    assert.equal(I.spreadsheetById('BOOK_one-1').name, 'Довідник (тест)');
+    assert.equal(I.spreadsheetById('NO_SUCH_BOOK'), null);
+    assert.throws(() => I.addSpreadsheet({ id: 'BOOK_one-1' }), /уже є/);
+    assert.throws(() => I.addSpreadsheet({ id: 'погане імʼя' }), /некоректний id/);
+    // таблицю видалено → як невідома; той самий id можна завести знову
+    book.remove();
+    assert.throws(() => g.SpreadsheetApp.openById('BOOK_one-1'), /Document BOOK_one-1 is missing/);
+    assert.equal(I.spreadsheetById('BOOK_one-1'), null);
+    assert.deepEqual(I.spreadsheets(), []);
+    const again = I.addSpreadsheet({ id: 'BOOK_one-1', access: false });
+    assert.equal(again.access(), false);
+    assert.deepEqual(again.sheetNames(), ['Аркуш1']);
+    assert.throws(() => g.SpreadsheetApp.openById('BOOK_one-1'), /You do not have permission/, 'нова таблиця з тим самим id — уже не «видалена»');
+    again.setAccess(true);
+    assert.equal(g.SpreadsheetApp.openById('BOOK_one-1').getSheets().length, 1);
+    assert.match(I.addSpreadsheet().id, /^1MOCKbook\d+$/, 'id за замовчуванням');
+  });
+
+  test('блокування скрипту — одне на виконання: вкладений tryLock вдається, releaseLock звільняє повністю; види блокувань окремі', () => {
+    const { globals: g, inspect: I } = createGasMock({ now: NOW });
+    const a = g.LockService.getScriptLock(), b = g.LockService.getScriptLock();
+    assert.equal(a.tryLock(10), true);
+    assert.equal(a.hasLock(), true);
+    assert.equal(b.hasLock(), true, 'той самий замок');
+    assert.equal(b.tryLock(10), true, 'це виконання його вже тримає');
+    b.releaseLock();
+    assert.equal(a.hasLock(), false, 'як у справжньому сервісі: releaseLock звільняє блокування цілком, а не «один рівень»');
+    assert.equal(I.lock.held(), false);
+    // «чужий» процес: лише свій вид блокування
+    I.lock.hold('user');
+    assert.equal(g.LockService.getUserLock().tryLock(1), false);
+    assert.equal(a.tryLock(1), true, 'блокування скрипту вільне');
+    assert.equal(I.lock.held('script'), true);
+    assert.equal(I.lock.held('user'), false);
+    assert.equal(I.lock.held('document'), false);
+    assert.equal(I.lock.held(), true);
+    a.releaseLock();
+    I.lock.release('user');
+    assert.equal(g.LockService.getUserLock().tryLock(1), true);
+    assert.deepEqual(I.lock.attempts.map((x) => x.kind + ':' + x.granted), ['script:true', 'script:true', 'user:false', 'script:true', 'user:true']);
+    assert.throws(() => I.lock.hold('nope'), /невідомий вид блокування/);
+  });
+});
+
+/* ================================================================== v1.2: секрет підпису */
+
+describe('AUTH_SECRET: секрет підпису токенів і хешів PIN', () => {
+  test('створюється сам за першої потреби (не лише в setup), стабільний, 64 hex; немає у відповідях, таблиці, журналі, вікнах', () => {
+    const P = project({ ui: true });
+    const props = P.G.PropertiesService.getScriptProperties();
+    props.setProperty('API_TOKEN', 'tok-lazy-0123456789');     // таблицю ще не налаштовано: setup не запускали
+    assert.equal(P.I.properties().AUTH_SECRET, undefined);
+    assert.equal(P.post({ action: 'ping' }).ok, true);
+    assert.equal(P.post({ action: 'bootstrap', token: 'чужий' }).error, 'BAD_TOKEN');
+    assert.equal(P.I.properties().AUTH_SECRET, undefined, 'запит без вірного токена секрету не створює');
+    const answers = [P.ok(P.call('bootstrap'))];
+    const secret = P.I.properties().AUTH_SECRET;
+    assert.match(secret, /^[0-9a-f]{64}$/);
+    assert.equal(P.G.gasEnv_().secret, secret, 'gasEnv_().secret — той самий секрет');
+    assert.equal(P.I.lock.held(), false, 'блокування після створення звільнено');
+    // далі не змінюється: запити, setup (двічі), задачі, меню
+    const s1 = J(P.G.setup());
+    assert.ok(!s1.generated.some((x) => /секрет|secret/i.test(x)), 'у «Згенеровано» — лише токен і PIN');
+    props.setProperty('API_TOKEN', 'tok-lazy-0123456789');
+    configure(P);
+    P.save('staff', { id: 'S2', name: 'Ірина Майстер', role: 'manager', pin: '2580', email: 'master@example.com' });
+    const lg = P.ok(login(P, 'S2', '2580'));
+    answers.push(s1, J(P.G.setup()), lg, P.ok(P.call('ping')), P.ok(P.call('bootstrap')), P.ok(P.admin('bootstrap')),
+      P.ok(as(P, lg.token, 'bootstrap')), P.ok(P.admin('settings_save', { values: { company: 'ТОВ «Секрет»' } })),
+      P.admin('staff_sync'), login(P, 'S2', '0000'), J(P.G.hourlyJob()), J(P.G.dailyJob()), J(P.G.showSecrets()), J(P.G.seedDemoData()),
+      J(P.G.syncStaffNow()), J(P.G.connectStaffRef('не адреса')), P.ok(P.admin('digest_preview')), P.ok(P.admin('notices')));
+    assert.equal(P.I.properties().AUTH_SECRET, secret, 'секрет стабільний');
+    assert.deepEqual(Object.keys(P.I.properties()).sort(), ['ADMIN_PIN', 'API_TOKEN', 'AUTH_SECRET', 'DAILY_TRIGGER', 'LAST_DAILY'], 'єдина нова властивість скрипту — AUTH_SECRET');
+    // ніде не показується
+    answers.forEach((a, i) => assert.ok(!JSON.stringify(a).includes(secret), 'відповідь ' + i));
+    assert.ok(!JSON.stringify(P.I.ui.alerts).includes(secret), 'вікна меню (зокрема «Показати токен і PIN»)');
+    assert.ok(P.I.ui.alerts.some((x) => x.title === 'Токен і PIN'));
+    assert.ok(!P.I.logs.some((l) => l.text.includes(secret)), 'журнал виконання');
+    assert.ok(!JSON.stringify(P.I.mails).includes(secret), 'листи');
+    for (const name of P.I.sheetNames()) assert.ok(!JSON.stringify(P.I.sheet(name).values()).includes(secret), 'аркуш ' + name);
+    for (const k of P.I.cache.keys()) assert.ok(!k.includes(secret) && !String(P.I.cache.get(k)).includes(secret), 'кеш');
+    // у іншої таблиці — інший секрет
+    assert.notEqual(ready().I.properties().AUTH_SECRET, secret);
+  });
+
+  test('некоректне значення замінюється новим; секрет видалили при підключеному довіднику → хеші PIN одразу перезаписано, старі входи скасовано', () => {
+    const P = refReady();
+    const props = P.G.PropertiesService.getScriptProperties();
+    const s1 = P.I.properties().AUTH_SECRET, h1 = pinHashes(P);
+    assert.equal(h1.length, 9);
+    const tok = tokenOf(P, 'E-109');
+    P.ok(as(P, tok, 'admin_check'));
+    props.deleteProperty('AUTH_SECRET');
+    const opens = P.I.calls.openById;
+    P.ok(P.call('bootstrap'));                                   // перший-ліпший запит: новий секрет → синхронізація
+    const s2 = P.I.properties().AUTH_SECRET;
+    assert.match(s2, /^[0-9a-f]{64}$/);
+    assert.notEqual(s2, s1);
+    assert.equal(P.I.calls.openById, opens + 1, 'довідник перечитано одразу');
+    const h2 = pinHashes(P);
+    assert.equal(h2.length, 9);
+    assert.ok(h2.every((h) => !h1.includes(h)), 'хеші PIN підписано новим секретом');
+    assert.equal(as(P, tok, 'admin_check').error, 'ADMIN_REQUIRED', 'вхід, підписаний старим секретом, скасовано');
+    assert.equal(P.ok(login(P, 'E-109', '7788')).admin, true, 'PIN діє й далі');
+    assert.ok(P.I.logs.some((l) => /Створено новий AUTH_SECRET — персонал оновлено з довідника/.test(l.text)));
+    P.ok(P.call('bootstrap'));
+    assert.equal(P.I.calls.openById, opens + 1, 'наступні запити довідник не читають');
+    // некоректне значення (хтось вписав власне): замінюється; саме значення в журнал не потрапляє
+    props.setProperty('AUTH_SECRET', 'not-a-valid-secret-VALUE');
+    P.ok(P.call('ping'));
+    const s3 = P.I.properties().AUTH_SECRET;
+    assert.match(s3, /^[0-9a-f]{64}$/);
+    assert.notEqual(s3, s2);
+    assert.ok(P.I.logs.some((l) => l.level === 'warn' && /AUTH_SECRET мала некоректний вигляд/.test(l.text)));
+    assert.ok(!P.I.logs.some((l) => l.text.includes('not-a-valid-secret-VALUE')));
+    assert.equal(P.ok(login(P, 'E-109', '7788')).level, 'pin');
+    // секрет зник, а довідник саме недоступний: запит виконується, причина — в журналі й налаштуваннях; щогодинна задача надолужить
+    P.ref.setAccess(false);
+    props.deleteProperty('AUTH_SECRET');
+    P.ok(P.call('bootstrap'));
+    assert.match(P.I.properties().AUTH_SECRET, /^[0-9a-f]{64}$/);
+    assert.ok(P.I.logs.some((l) => l.level === 'error' && /Створено новий AUTH_SECRET, але персонал із довідника не оновлено: .*немає доступу/.test(l.text)));
+    assert.match(setting(P, 'staff_sync_note'), /^Не оновлено /);
+    assert.equal(login(P, 'E-109', '7788', 'T-після-збою').error, 'BAD_PIN', 'хеші ще старі');
+    P.ref.setAccess(true);
+    assert.equal(J(P.G.hourlyJob()).staff_sync.updated, 9);
+    assert.equal(P.ok(login(P, 'E-109', '7788', 'T-після-збою')).level, 'pin');
+    // у ручному режимі новий секрет нічого не читає
+    const Q = ready();
+    configure(Q);
+    Q.G.PropertiesService.getScriptProperties().deleteProperty('AUTH_SECRET');
+    Q.ok(Q.call('bootstrap'));
+    assert.match(Q.I.properties().AUTH_SECRET, /^[0-9a-f]{64}$/);
+    assert.equal(Q.I.calls.openById, undefined);
+  });
+
+  test('створення — під блокуванням скрипту: зайняте → LOCKED і секрету немає; створив інший запит — береться його секрет', () => {
+    const P = ready();
+    configure(P);
+    const props = P.G.PropertiesService.getScriptProperties();
+    props.deleteProperty('AUTH_SECRET');
+    P.I.lock.hold();
+    const r = P.call('bootstrap');
+    assert.equal(r.error, 'LOCKED');
+    assert.equal(r.message, LinesCore.ERR_MSG.LOCKED);
+    assert.equal(P.I.properties().AUTH_SECRET, undefined, 'без блокування секрет не створюється');
+    P.I.lock.release();
+    P.ok(P.call('bootstrap'));
+    const secret = P.I.properties().AUTH_SECRET;
+    assert.match(secret, /^[0-9a-f]{64}$/);
+    assert.equal(P.I.lock.held(), false);
+    // секрет уже є — читання й вхід блокування не чекають
+    P.I.lock.hold();
+    P.ok(P.call('bootstrap'));
+    P.I.lock.release();
+    // поки цей запит чекав блокування, секрет створив інший запит → береться вже створений
+    const other = 'ab'.repeat(32), real = P.G.LockService;
+    props.deleteProperty('AUTH_SECRET');
+    P.G.LockService = {
+      getScriptLock() {
+        const lk = real.getScriptLock();
+        return { tryLock(ms) { if (!props.getProperty('AUTH_SECRET')) props.setProperty('AUTH_SECRET', other); return lk.tryLock(ms); },
+          waitLock: (ms) => lk.waitLock(ms), releaseLock: () => lk.releaseLock(), hasLock: () => lk.hasLock() };
+      }
+    };
+    try {
+      assert.equal(P.G.gasEnv_().secret, other);
+      assert.equal(P.G.AUTH_FRESH_, false, 'секрет створено не цим виконанням — синхронізація не потрібна');
+    } finally { P.G.LockService = real; }
+    assert.equal(P.I.properties().AUTH_SECRET, other);
+    assert.equal(P.I.lock.held(), false);
+  });
+});
+
+/* ================================================================== v1.2: особистий вхід */
+
+describe('login: особистий вхід працівника з PIN', () => {
+  const viaGet = (P, req) => JSON.parse(P.G.doGet({ parameter: { payload: JSON.stringify({ token: P.token, ...req }) } }).getContent());
+
+  test('вірний PIN → токен; невірний → BAD_PIN; без PIN, без доступу, не зі списку; у пакеті — не можна; чуже блокування не заважає', () => {
+    const P = refReady();
+    const r = P.ok(login(P, 'E-101', '0427'));
+    assert.equal(r.level, 'pin');
+    assert.match(r.token, /^t1\|E-101\|\d+\|\d+\|pin\|[0-9a-f]{40}$/);
+    assert.equal(r.staff.id, 'E-101');
+    assert.equal(r.staff.name, refPerson('E-101').name);
+    assert.deepEqual(r.caps, { use: true, admin: false });
+    assert.equal(r.admin, false);
+    assert.ok(Date.parse(r.exp) > Date.parse(NOW));
+    assertClean(P, r, 'login');
+    assert.equal(login(P, 'E-101', '0428').error, 'BAD_PIN');
+    assert.equal(login(P, 'E-101', '427').error, 'BAD_PIN', 'без нуля на початку — інший PIN');
+    assert.equal(login(P, 'E-101', '0428').message, LinesCore.ERR_MSG.BAD_PIN);
+    assert.equal(P.ok(login(P, 'E-102', '2468')).level, 'pin', 'PIN, що в довіднику записаний числом');
+    assert.equal(P.ok(login(P, 'E-104', '13572468')).level, 'pin', 'PIN із 8 цифр');
+    assert.equal(P.ok(login(P, 'E-101', ' 0427 ')).level, 'pin', 'пробіли довкола PIN не заважають');
+    assert.equal(login(P, 'E-101').error, 'PIN_REQUIRED');
+    const none = P.ok(login(P, 'E-103'));
+    assert.equal(none.level, 'none', 'у людини немає PIN (pin_policy = if_set)');
+    assert.match(none.token, /\|none\|/);
+    assert.equal(login(P, 'E-110', '9900').error, 'NO_ACCESS', 'активний, але без ролі для ліній');
+    assert.equal(login(P, 'E-112', '4545').error, 'NOT_FOUND', 'звільнений');
+    assert.equal(login(P, 'NOPE', '0427').error, 'NOT_FOUND');
+    assert.equal(P.call('login', {}).ok, false);
+    const mgr = P.ok(login(P, 'E-105', '1122'));
+    assert.equal(mgr.admin, true);
+    assert.deepEqual(mgr.caps, { use: true, admin: true });
+    // резервний канал клієнта (GET) — та сама дія
+    assert.equal(viaGet(P, { action: 'login', staff_id: 'E-107', pin: '5566', device: 'T1' }).level, 'pin');
+    assert.equal(viaGet(P, { action: 'login', staff_id: 'E-107', pin: '5567', device: 'T1' }).error, 'BAD_PIN');
+    // без токена доступу PIN не перевіряється взагалі
+    assert.equal(P.post({ action: 'login', staff_id: 'E-101', pin: '0427' }).error, 'BAD_TOKEN');
+    // у пакеті login не виконується (обмеження спроб обійти не можна)
+    const b = P.ok(P.call('batch', { ops: [{ op_id: 1, action: 'login', staff_id: 'E-101', pin: '0427' }, { op_id: 2, action: 'login', staff_id: 'E-101', pin: '0000' }] }));
+    assert.deepEqual(b.results.map((x) => x.error), ['BAD_REQUEST', 'BAD_REQUEST']);
+    assert.match(b.results[0].message, /не можна надсилати в пакеті/);
+    assert.doesNotMatch(JSON.stringify(b), /t1\|/);
+    // login — не запис: чуже блокування йому не заважає (і невдала спроба під ним — теж без помилки)
+    P.I.lock.hold();
+    assert.equal(P.ok(login(P, 'E-101', '0427')).level, 'pin');
+    assert.equal(login(P, 'E-101', '0429').error, 'BAD_PIN');
+    P.I.lock.release();
+    assert.equal(P.I.lock.held(), false);
+    // ручний режим (без довідника): PIN з аркуша «Персонал»
+    const Q = ready();
+    configure(Q);
+    Q.save('staff', { id: 'S1', pin: '0427' });
+    assert.equal(Q.ok(login(Q, 'S1', '0427')).level, 'pin');
+    assert.equal(login(Q, 'S1', '0428').error, 'BAD_PIN');
+    assert.equal(login(Q, 'E-101', '0427').error, 'NOT_FOUND');
+  });
+
+  test('підбір PIN: 5 невдалих спроб на людину з одного пристрою → RATE_LIMIT; той самий невірний PIN — один раз; успіх скидає лічильник; PIN немає ні в журналі, ні в кеші', () => {
+    const P = refReady();
+    const used = ['0427', '2468', '13572468', '1122', '0000'];
+    const bad = (id, pin, device) => { used.push(pin); return login(P, id, pin, device); };
+    // 5 різних невірних PIN з одного планшета
+    for (let i = 0; i < 5; i++) assert.equal(bad('E-101', '100' + i, 'T1').error, 'BAD_PIN', 'спроба ' + (i + 1));
+    const lim = login(P, 'E-101', '0427', 'T1');
+    assert.equal(lim.error, 'RATE_LIMIT', 'навіть вірний PIN: перевірка обмеження — до перевірки PIN');
+    assert.equal(lim.message, LinesCore.ERR_MSG.RATE_LIMIT);
+    assert.equal(bad('E-101', '1005', 'T1').error, 'RATE_LIMIT');
+    assert.equal(viaGet(P, { action: 'login', staff_id: 'E-101', pin: '0427', device: 'T1' }).error, 'RATE_LIMIT', 'резервний канал — те саме обмеження');
+    // інша людина на тому самому планшеті й та сама людина на іншому — працюють
+    assert.equal(P.ok(login(P, 'E-102', '2468', 'T1')).level, 'pin');
+    assert.equal(P.ok(login(P, 'E-101', '0427', 'T2')).level, 'pin');
+    // запит без PIN підбором бути не може — не обмежується
+    assert.equal(P.ok(login(P, 'E-103', undefined, 'T1')).level, 'none');
+    assert.equal(login(P, 'E-101', undefined, 'T1').error, 'PIN_REQUIRED');
+    // той самий невірний PIN (напр. планшет повторює запит) — рахується один раз
+    for (let i = 0; i < 20; i++) assert.equal(login(P, 'E-104', '0000', 'T3').error, 'BAD_PIN');
+    assert.equal(P.ok(login(P, 'E-104', '13572468', 'T3')).level, 'pin');
+    // вдалий вхід скидає лічильник пари «людина + пристрій»
+    for (let i = 0; i < 4; i++) assert.equal(bad('E-105', '200' + i, 'T4').error, 'BAD_PIN');
+    assert.equal(P.ok(login(P, 'E-105', '1122', 'T4')).level, 'pin');
+    for (let i = 0; i < 4; i++) assert.equal(bad('E-105', '300' + i, 'T4').error, 'BAD_PIN');
+    assert.equal(P.ok(login(P, 'E-105', '1122', 'T4')).level, 'pin', 'після успішного входу відлік почався заново');
+    // відповіді «не зі списку» / «немає доступу» лічильників не чіпають
+    for (let i = 0; i < 30; i++) assert.equal(bad('NOPE', '400' + (i % 10), 'T5').error, 'NOT_FOUND');
+    for (let i = 0; i < 30; i++) assert.equal(bad('E-110', '500' + (i % 10), 'T5').error, 'NO_ACCESS');
+    // PIN (ні вірний, ні невірний) не потрапляє в журнал виконання; у кеші — лише ключовані відбитки
+    const logText = P.I.logs.map((l) => l.text).join('\n');
+    for (const pin of used) assert.ok(!pinInText(logText, pin), 'PIN ' + pin + ' у журналі');
+    const keys = P.I.cache.keys();
+    assert.ok(keys.length >= 3);
+    let marks = 0;
+    for (const k of keys) {
+      assert.match(k, /^(fl_lg_[0-9a-f]{32}|fl_ls_[0-9a-f]{32}|fl_lg_all)$/, k + ': ключ — хеш, без ID людини й назви пристрою');
+      const v = P.I.cache.get(k);
+      if (v === null) continue;                                  // лічильник скинуто вдалим входом
+      assert.match(v, /^\{"n":\d+,"t":\d+,"last":"[0-9a-f]{0,16}"\}$/, 'у кеші — лічильник і відбиток останньої невдалої спроби');
+      const last = JSON.parse(v).last;
+      if (!last) continue;
+      marks++;
+      // відбиток — ключований (секретом): це не PIN і не його простий хеш
+      for (const pin of used) {
+        assert.notEqual(last, pin);
+        assert.ok(LinesCore.sha256(pin).indexOf(last) !== 0 && LinesCore.sha256('pin:' + pin).indexOf(last) !== 0, 'простий хеш PIN у кеші');
+      }
+    }
+    assert.ok(marks >= 1, 'відбиток останньої невдалої спроби є (E-101 / T1)');
+    // загальний лічильник: 5 (E-101) + 1 (двадцять однакових спроб E-104) + 4 + 4 (E-105); «не зі списку» й «немає доступу» — не рахуються
+    assert.equal(JSON.parse(P.I.cache.get('fl_lg_all')).n, 14);
+    assert.equal(P.I.lock.held(), false);
+    // через 10 хвилин обмеження знято
+    P.advance(10 * MIN + 1000);
+    assert.equal(P.ok(login(P, 'E-101', '0427', 'T1')).level, 'pin');
+  });
+
+  test('підбір PIN: 15 невдалих спроб на людину з усіх пристроїв; 100 — на всіх разом; вікно 10 хвилин', () => {
+    const P = refReady();
+    // зміна пристрою не допомагає: 15 спроб на людину
+    for (let i = 0; i < 15; i++) assert.equal(login(P, 'E-101', String(5000 + i), 'пристрій-' + i).error, 'BAD_PIN', 'спроба ' + (i + 1));
+    assert.equal(login(P, 'E-101', '0427', 'новий пристрій').error, 'RATE_LIMIT');
+    assert.equal(P.ok(login(P, 'E-102', '2468', 'новий пристрій')).level, 'pin', 'інших людей не зачеплено');
+    // загальний ліміт: 100 невдалих спроб (уже 15; ще 5 людей × 15 = 75 і 10 — разом 100)
+    let n = 0;
+    for (const id of ['E-102', 'E-104', 'E-105', 'E-106', 'E-107']) {
+      for (let i = 0; i < 15; i++) assert.equal(login(P, id, String(6000 + i), 'd' + (n++)).error, 'BAD_PIN', id + ' ' + i);
+    }
+    for (let i = 0; i < 9; i++) assert.equal(login(P, 'E-109', String(7000 + i), 'd' + (n++)).error, 'BAD_PIN');
+    assert.equal(P.ok(login(P, 'E-111', '1212', 'ще один')).level, 'pin', '99 невдалих спроб — ще працює');
+    assert.equal(login(P, 'E-109', '7009', 'd' + (n++)).error, 'BAD_PIN');          // сота
+    assert.equal(login(P, 'E-111', '1212', 'ще один').error, 'RATE_LIMIT', 'загальний ліміт: навіть вірний PIN і новий пристрій');
+    assert.equal(login(P, 'E-109', '7788', 'кабінет').error, 'RATE_LIMIT');
+    assert.equal(P.ok(login(P, 'E-103', undefined, 'ще один')).level, 'none', 'вхід без PIN не обмежується');
+    assert.equal(P.ok(P.call('bootstrap')).ok, true, 'планшети працюють');
+    assert.equal(P.ok(P.admin('admin_check')).ok, true, 'аварійний PIN власника має власні лічильники');
+    P.advance(10 * MIN + 1000);
+    assert.equal(P.ok(login(P, 'E-111', '1212', 'ще один')).level, 'pin');
+    assert.equal(P.ok(login(P, 'E-101', '0427', 'новий пристрій')).level, 'pin');
+  });
+});
+
+/* ================================================================== v1.2: права керівника */
+
+describe('доступ керівника: особистий вхід (токен) і аварійний PIN власника', () => {
+  test('токен керівника, що увійшов із PIN, відкриває адмін-дії (записи — під блокуванням); аварійний PIN діє й далі', () => {
+    const P = refReady();
+    const tok = tokenOf(P, 'E-105');
+    assert.equal(P.ok(as(P, tok, 'admin_check')).ok, true);
+    const b = P.ok(as(P, tok, 'bootstrap'));
+    assert.equal(b.admin, true);
+    assert.equal(b.settings.staff_source, REF.url, 'керівник бачить адресу довідника');
+    assert.ok(b.staff.some((s) => s.id === 'E-110' && s.roles === 'stock.use'), 'і повний список персоналу з ролями');
+    P.ok(as(P, tok, 'save', { table: 'lines', row: { id: 'L1', name: 'Лінія 1' } }));
+    assert.equal(P.row('lines', 'L1')['Назва'], 'Лінія 1');
+    P.ok(as(P, tok, 'settings_save', { values: { company: 'ТОВ «Тест»' } }));
+    assert.equal(setting(P, 'company'), 'ТОВ «Тест»');
+    P.ok(as(P, tok, 'save', { table: 'staff', row: { id: 'E-101', line_ids: 'L1' } }));
+    assert.equal(P.row('staff', 'E-101')['Лінії'], 'L1');
+    assert.equal(P.ok(as(P, tok, 'staff_sync')).total, 12);
+    P.ok(as(P, tok, 'digest_preview'));
+    P.ok(as(P, tok, 'notices'));
+    // запис керівника — під блокуванням скрипту (зайняте → LOCKED), читання — без нього
+    P.I.lock.hold();
+    assert.equal(as(P, tok, 'save', { table: 'lines', row: { id: 'L2', name: 'Лінія 2' } }).error, 'LOCKED');
+    assert.equal(as(P, tok, 'staff_sync').error, 'LOCKED');
+    assert.equal(P.ok(as(P, tok, 'admin_check')).ok, true);
+    P.I.lock.release();
+    assert.equal(P.row('lines', 'L2'), undefined);
+    // пакет від керівника: адмін-операції виконуються
+    const r = P.ok(as(P, tok, 'batch', { ops: [{ op_id: 1, action: 'save', table: 'lines', row: { id: 'L2', name: 'Лінія 2' } },
+      { op_id: 2, action: 'settings_save', values: { warn_days: 5 } }] }));
+    assert.deepEqual(r.results.map((x) => x.ok), [true, true]);
+    assert.equal(P.row('lines', 'L2')['Назва'], 'Лінія 2');
+    // анулювання запису — з іменем керівника
+    const op = tokenOf(P, 'E-101');
+    P.ok(as(P, op, 'event', { id: 'e1', ts: P.iso(), line_id: 'L1', state: 'run', staff_id: 'E-101', operator: 'Демченко О. Т.' }, 'Планшет лінії 1'));
+    assert.equal(P.row('events', 'e1')['Підтвердження особи'], 'PIN');
+    P.ok(as(P, tok, 'void', { table: 'events', id: 'e1', note: 'Помилковий запис' }));
+    assert.equal(P.row('events', 'e1')['Анульовано'], true);
+    assert.match(P.row('events', 'e1')['Хто анулював'], /Шаблонна/);
+    // аварійний PIN власника діє, як і раніше; невірний аварійний PIN не заважає особистому входу
+    assert.equal(P.ok(P.admin('admin_check')).ok, true);
+    assert.equal(P.ok(P.post({ action: 'admin_check', token: P.token, device: 'Планшет майстра', admin: wrongPin(P.pin, 0), op_token: tok })).ok, true);
+    assert.equal(P.post({ action: 'admin_check', token: P.token, device: 'Планшет майстра', admin: wrongPin(P.pin, 0) }).error, 'ADMIN_REQUIRED');
+    // без токена доступу особистий токен нічого не дає
+    assert.equal(P.post({ action: 'admin_check', op_token: tok }).error, 'BAD_TOKEN');
+    // ручний режим: керівник з аркуша «Персонал» із PIN — так само; без PIN — ні
+    const Q = ready();
+    Q.save('staff', { id: 'M1', name: 'Керівник Тестовий', role: 'manager', pin: '2580' });
+    Q.save('staff', { id: 'M2', name: 'Керівник Без-Пін', role: 'manager' });
+    Q.save('staff', { id: 'S1', name: 'Олена Коваленко', role: 'operator', pin: '1111' });
+    assert.equal(Q.ok(as(Q, Q.ok(login(Q, 'M1', '2580')).token, 'admin_check')).ok, true);
+    assert.equal(as(Q, Q.ok(login(Q, 'M2')).token, 'admin_check').error, 'ADMIN_REQUIRED');
+    assert.equal(as(Q, Q.ok(login(Q, 'S1', '1111')).token, 'admin_check').error, 'ADMIN_REQUIRED');
+  });
+
+  test('без прав керівника → ADMIN_REQUIRED: оператор, вхід без PIN, підробка, чужий секрет, прострочений, роль забрали; до блокування й довідника справа не доходить', () => {
+    const P = refReady();
+    P.save('lines', { id: 'L1', name: 'Лінія 1' });
+    const opens = P.I.calls.openById;
+    const denied = (tok, what) => {
+      assert.equal(as(P, tok, 'admin_check').error, 'ADMIN_REQUIRED', what);
+      assert.equal(as(P, tok, 'admin_check').message, LinesCore.ERR_MSG.ADMIN_REQUIRED, what);
+      assert.equal(as(P, tok, 'save', { table: 'lines', row: { id: 'LX', name: 'X' } }).error, 'ADMIN_REQUIRED', what);
+      assert.equal(as(P, tok, 'staff_sync', { force: true }).error, 'ADMIN_REQUIRED', what);
+      assert.equal(as(P, tok, 'settings_save', { values: { roles_admin: 'line.use', staff_source: '' } }).error, 'ADMIN_REQUIRED', what);
+      assert.equal(as(P, tok, 'settings_save', { values: { staff_source: 'https://docs.google.com/spreadsheets/d/1OTHERbook0000000000000000000000000000000000/edit' } }).error, 'ADMIN_REQUIRED', what);
+      assert.equal(as(P, tok, 'void', { table: 'events', id: 'e1' }).error, 'ADMIN_REQUIRED', what);
+      assert.equal(as(P, tok, 'digest_preview').error, 'ADMIN_REQUIRED', what);
+      const b = P.ok(as(P, tok, 'bootstrap'));
+      assert.equal(b.admin, false, what);
+      assert.equal('staff_source' in b.settings, false, what + ': адресу довідника планшет не бачить');
+      const res = P.ok(as(P, tok, 'batch', { ops: [{ op_id: 1, action: 'save', table: 'lines', row: { id: 'LX', name: 'X' } },
+        { op_id: 2, action: 'settings_save', values: { roles_admin: 'line.use' } }] })).results;
+      assert.deepEqual(res.map((x) => x.error), ['ADMIN_REQUIRED', 'ADMIN_REQUIRED'], what);
+      assert.equal(P.row('lines', 'LX'), undefined, what);
+      assert.equal(setting(P, 'roles_admin'), 'line.admin mech.admin admin', what);
+      assert.equal(setting(P, 'staff_source'), REF.url, what);
+      assert.equal(P.I.calls.openById, opens, what + ': довідник не читався');
+    };
+    // оператор із PIN
+    const op = tokenOf(P, 'E-101');
+    denied(op, 'оператор');
+    denied('', 'без токена');
+    denied('щось', 'сміття');
+    denied({ staff_id: 'E-105', level: 'pin' }, 'обʼєкт замість токена');
+    // без прав запит відхиляється ще до блокування (і не чекає на нього)
+    P.I.lock.hold();
+    assert.equal(as(P, op, 'save', { table: 'lines', row: { id: 'LX', name: 'X' } }).error, 'ADMIN_REQUIRED');
+    assert.equal(as(P, op, 'staff_sync').error, 'ADMIN_REQUIRED');
+    P.I.lock.release();
+    // підробки: зіпсований підпис, чуже імʼя у вірно підписаному токені, «підвищений» рівень
+    const mgr = tokenOf(P, 'E-105');
+    P.ok(as(P, mgr, 'admin_check'));
+    denied(mgr.replace(/.$/, (c) => (c === '0' ? '1' : '0')), 'зіпсований підпис');
+    denied(op.replace('E-101', 'E-105'), 'чуже імʼя в токені оператора');
+    const noPin = P.ok(login(P, 'E-103'));
+    denied(noPin.token, 'вхід без PIN');
+    denied(noPin.token.replace('|none|', '|pin|').replace('E-103', 'E-105'), '«підвищений» токен');
+    // токен керівника тієї самої людини з іншої таблиці (інший AUTH_SECRET)
+    const Q = refReady();
+    const foreign = tokenOf(Q, 'E-105');
+    Q.ok(as(Q, foreign, 'admin_check'));
+    denied(foreign, 'токен, підписаний іншим секретом');
+    // … а з тим самим секретом — діє: підпис токена тримається саме на AUTH_SECRET
+    Q.G.PropertiesService.getScriptProperties().setProperty('AUTH_SECRET', P.I.properties().AUTH_SECRET);
+    assert.equal(Q.ok(as(Q, mgr, 'admin_check')).ok, true);
+    // керівник без PIN у довіднику: вхід без PIN прав керівника не дає
+    editRef(P, { 'E-109': { pin: '' } });
+    P.ok(P.admin('staff_sync'));
+    const weak = P.ok(login(P, 'E-109'));
+    assert.equal(weak.level, 'none');
+    assert.equal(weak.admin, false);
+    const opens2 = P.I.calls.openById;
+    assert.equal(as(P, weak.token, 'admin_check').error, 'ADMIN_REQUIRED');
+    assert.equal(as(P, weak.token, 'staff_sync').error, 'ADMIN_REQUIRED');
+    assert.equal(P.I.calls.openById, opens2);
+    // роль керівника забрали в довіднику → після оновлення виданий раніше токен прав не дає
+    P.ok(as(P, mgr, 'admin_check'));
+    editRef(P, { 'E-105': { roles_del: 'line.admin' } });
+    P.ok(P.admin('staff_sync'));
+    assert.equal(as(P, mgr, 'admin_check').error, 'ADMIN_REQUIRED');
+    assert.equal(P.ok(as(P, mgr, 'bootstrap')).admin, false);
+    editRef(P, { 'E-105': { roles_del: '' } });
+    P.ok(P.admin('staff_sync'));
+    P.ok(as(P, mgr, 'admin_check'));
+    // керівника звільнили
+    editRef(P, { 'E-105': { status: 'Звільнений' } });
+    P.ok(P.admin('staff_sync'));
+    assert.equal(as(P, mgr, 'admin_check').error, 'ADMIN_REQUIRED');
+    editRef(P, { 'E-105': { status: 'Активний' } });
+    P.ok(P.admin('staff_sync'));
+    P.ok(as(P, mgr, 'admin_check'));
+    // прострочений вхід
+    P.advance(15 * HOUR);
+    assert.equal(as(P, mgr, 'admin_check').error, 'ADMIN_REQUIRED');
+    assert.equal(P.ok(P.admin('admin_check')).ok, true, 'аварійний PIN — завжди');
+  });
+});
+
+/* ================================================================== v1.2: атаки через _ref */
+
+const FAKE_URL = 'https://docs.google.com/spreadsheets/d/1ATTACKERbook00000000000000000000000000000000/edit';
+const FAKE_REF = {
+  employees: [['emp_id', 'ПІБ повне', 'ПІБ короткий', 'pos_id', 'Статус', 'Email', 'PIN', 'Ролі додатково', 'Ролі відібрані'],
+    ['HACK-1', 'Зловмисник Підставний Фейкович', 'Зловмисник П. Ф.', 'POS-X', 'Активний', 'hack@example.com', '0000', 'admin line.admin mech.admin line.use', '']],
+  positions: [['pos_id', 'Назва посади', 'Підрозділ', 'Ролі типові'], ['POS-X', 'Директор', 'Адміністрація', 'admin line.admin line.use']]
+};
+/* підставної людини немає ні в таблиці, ні у відповідях; увійти нею не можна */
+function assertNoFake(P, what) {
+  for (const name of P.I.sheetNames()) {
+    const text = JSON.stringify(P.I.sheet(name).values());
+    assert.ok(!/HACK-1|Зловмисник|hack@example\.com|POS-X/.test(text), what + ': аркуш «' + name + '»');
+  }
+  assert.equal(login(P, 'HACK-1', '0000', 'пристрій зловмисника').error, 'NOT_FOUND', what);
+  assert.equal(login(P, 'HACK-1', undefined, 'пристрій зловмисника').error, 'NOT_FOUND', what);
+  assert.ok(!JSON.stringify(P.ok(P.admin('bootstrap'))).includes('HACK-1'), what);
+}
+
+describe('АТАКА: довідник персоналу, надісланий клієнтом (_ref), ніколи не використовується', () => {
+  test('ручний режим: staff_sync із _ref відхилено; settings_save і пакет із _ref людей не додають і режим не перемикають', () => {
+    const P = ready();
+    configure(P);
+    const before = staffCells(P);
+    // staff_sync з аварійним PIN і підставним довідником
+    let r = P.admin('staff_sync', { _ref: FAKE_REF, force: true });
+    assert.equal(r.error, 'BAD_REQUEST');
+    assert.match(r.message, /Довідник персоналу не підключено/);
+    assert.equal(P.call('staff_sync', { _ref: FAKE_REF }).error, 'ADMIN_REQUIRED');
+    // settings_save з _ref: звичайні значення зберігаються — і тільки
+    P.ok(P.admin('settings_save', { values: { company: 'ТОВ «Атака»' }, _ref: FAKE_REF }));
+    assert.equal(setting(P, 'company'), 'ТОВ «Атака»');
+    // settings_save з _ref і адресою таблиці, якої сервер відкрити не може → нічого не збережено
+    r = P.admin('settings_save', { values: { staff_source: FAKE_URL, company: 'ТОВ «Атака 2»' }, _ref: FAKE_REF });
+    assert.equal(r.error, 'BAD_REQUEST');
+    assert.match(r.message, /Не вдалося відкрити довідник персоналу/);
+    assert.equal(P.I.calls.openById, 1, 'сервер сам спробував відкрити таблицю за адресою');
+    assert.equal(setting(P, 'staff_source'), '');
+    assert.equal(setting(P, 'company'), 'ТОВ «Атака»');
+    // пакет: _ref у самому пакеті та в кожній операції
+    r = P.ok(P.admin('batch', { _ref: FAKE_REF, ops: [
+      { op_id: 1, action: 'staff_sync', _ref: FAKE_REF, force: true },
+      { op_id: 2, action: 'settings_save', values: { staff_source: FAKE_URL }, _ref: FAKE_REF },
+      { op_id: 3, action: 'settings_save', values: { staff_ref_employees: 'Люди' }, _ref: FAKE_REF },
+      { op_id: 4, action: 'save', table: 'lines', row: { id: 'L9', name: 'Лінія 9' }, _ref: FAKE_REF },
+      { op_id: 5, action: 'settings_save', values: { staff_source: '', warn_days: 3 }, _ref: FAKE_REF }
+    ] }));
+    assert.deepEqual(r.results.map((x) => [x.op_id, x.ok ? 'ok' : x.error]), [[1, 'BAD_REQUEST'], [2, 'BAD_REQUEST'], [3, 'BAD_REQUEST'], [4, 'ok'], [5, 'ok']]);
+    assert.match(r.results[0].message, /не можна надсилати в пакеті/);
+    assert.match(r.results[1].message, /окремим запитом, не в пакеті/);
+    assert.match(r.results[2].message, /окремим запитом, не в пакеті/);
+    assert.equal(P.I.calls.openById, 1, 'пакет довідник не читає');
+    assert.equal(setting(P, 'staff_source'), '');
+    assert.equal(setting(P, 'staff_ref_employees'), '_REF_Employees');
+    assert.equal(setting(P, 'warn_days'), '3');
+    assert.equal(P.row('lines', 'L9')['Назва'], 'Лінія 9');
+    assert.equal(P.ok(P.call('bootstrap')).settings.staff_ref, false);
+    assert.equal(staffCells(P), before, '«Персонал» не змінено');
+    assertNoFake(P, 'ручний режим');
+  });
+
+  test('режим довідника: staff_sync, settings_save, пакет, параметри URL, GET і "__proto__" — у «Персонал» лише люди зі справжнього довідника', () => {
+    const P = refReady();
+    const before = staffCells(P);
+    const tok = tokenOf(P, 'E-105');
+    const parse = (out) => JSON.parse(out.getContent());
+    // staff_sync: сервер читає справжній довідник, _ref клієнта викинуто (і з force)
+    let r = P.ok(P.admin('staff_sync', { _ref: FAKE_REF, force: true }));
+    assert.equal(r.total, 12);
+    assert.equal(r.added + r.updated + r.deactivated, 0);
+    r = P.ok(as(P, tok, 'staff_sync', { _ref: FAKE_REF }));
+    assert.equal(r.total, 12);
+    assert.equal(as(P, tokenOf(P, 'E-101'), 'staff_sync', { _ref: FAKE_REF }).error, 'ADMIN_REQUIRED');
+    // _ref параметром URL (doPost доповнює тіло параметрами)
+    r = parse(P.G.doPost({ postData: { contents: JSON.stringify({ action: 'staff_sync', token: P.token, admin: P.pin }), type: 'text/plain' },
+      parameter: { _ref: JSON.stringify(FAKE_REF), force: '1' } }));
+    assert.equal(r.total, 12);
+    // GET (резервний канал): _ref у payload і окремим параметром
+    r = parse(P.G.doGet({ parameter: { payload: JSON.stringify({ action: 'staff_sync', token: P.token, admin: P.pin, _ref: FAKE_REF, force: true }), _ref: 'x' } }));
+    assert.equal(r.total, 12);
+    // "__proto__" у JSON: _ref «у спадок» від підміненого прототипу
+    const evil = '{"action":"staff_sync","token":' + JSON.stringify(P.token) + ',"admin":' + JSON.stringify(P.pin) +
+      ',"force":true,"__proto__":{"_ref":' + JSON.stringify(FAKE_REF) + '}}';
+    assert.ok(JSON.parse(evil).__proto__._ref, 'перевірка самого тесту: ключ "__proto__" є в JSON');
+    r = parse(P.G.doGet({ parameter: { payload: evil } }));
+    assert.equal(r.ok, true);
+    assert.equal(r.total, 12);
+    r = parse(P.G.doPost({ postData: { contents: evil, type: 'text/plain' }, parameter: {} }));
+    assert.equal(r.total, 12);
+    // пакет: операції з _ref і з "__proto__"
+    const evilBatch = '{"action":"batch","token":' + JSON.stringify(P.token) + ',"admin":' + JSON.stringify(P.pin) + ',"ops":[' +
+      '{"op_id":1,"action":"staff_sync","force":true,"__proto__":{"_ref":' + JSON.stringify(FAKE_REF) + '}},' +
+      '{"op_id":2,"action":"staff_sync","_ref":' + JSON.stringify(FAKE_REF) + '},' +
+      '{"op_id":3,"action":"settings_save","values":{"staff_source":' + JSON.stringify(FAKE_URL) + '},"_ref":' + JSON.stringify(FAKE_REF) + '},' +
+      '{"op_id":4,"action":"settings_save","values":{"staff_ref_positions":"Посади"},"__proto__":{"_ref":' + JSON.stringify(FAKE_REF) + '}}]}';
+    for (const res of [parse(P.G.doPost({ postData: { contents: evilBatch, type: 'text/plain' }, parameter: {} })), parse(P.G.doGet({ parameter: { payload: evilBatch } }))]) {
+      assert.equal(res.ok, true);
+      assert.deepEqual(res.results.map((x) => x.error), ['BAD_REQUEST', 'BAD_REQUEST', 'BAD_REQUEST', 'BAD_REQUEST']);
+    }
+    assert.equal(setting(P, 'staff_source'), REF.url);
+    assert.equal(setting(P, 'staff_ref_positions'), '_REF_Positions');
+    // settings_save з _ref: нова адреса, якої сервер відкрити не може; нові назви аркушів, яких немає
+    r = P.admin('settings_save', { values: { staff_source: FAKE_URL }, _ref: FAKE_REF });
+    assert.equal(r.error, 'BAD_REQUEST');
+    r = P.admin('settings_save', { values: { staff_ref_employees: 'Люди зловмисника' }, _ref: FAKE_REF });
+    assert.equal(r.error, 'BAD_REQUEST');
+    assert.match(r.message, /немає аркуша «Люди зловмисника»/);
+    // settings_save тієї самої адреси (без змін) з _ref — звичайне збереження
+    P.ok(P.admin('settings_save', { values: { staff_source: REF.url, company: 'ТОВ «Атака»' }, _ref: FAKE_REF }));
+    assert.equal(setting(P, 'staff_source'), REF.url);
+    assert.equal(setting(P, 'staff_ref_employees'), '_REF_Employees');
+    assert.equal(staffCells(P), before, '«Персонал» не змінено');
+    assertNoFake(P, 'режим довідника');
+    // люди справжнього довідника на місці
+    assert.equal(P.rows('staff').length, 11);
+    assert.equal(P.ok(login(P, 'E-101', '0427')).level, 'pin');
+  });
+
+  test('сам сервер кладе в запит лише щойно прочитаний довідник і прибирає його після дії; до ядра клієнтський _ref не доходить', () => {
+    const P = refReady();
+    const seen = [];
+    const real = P.G.LinesCore.createApp;
+    // підглядаємо, що отримує ядро
+    P.G.LinesCore.createApp = function (store, env) {
+      const app = real(store, env), handle = app.handle;
+      app.handle = function (req, ctx) {
+        seen.push({ action: req.action, ref: req._ref ? { id: req._ref.id, rows: req._ref.employees.length } : null,
+          own: Object.keys(req).includes('_ref'), ops: Array.isArray(req.ops) ? Array.from(req.ops, (o) => Object.keys(o).includes('_ref') || o._ref !== undefined) : null });
+        return handle(req, ctx);
+      };
+      return app;
+    };
+    try {
+      const req = { action: 'staff_sync', token: P.token, admin: P.pin, _ref: FAKE_REF };
+      assert.equal(J(P.G.handleRequest_(req)).ok, true);
+      assert.equal(Object.keys(req).includes('_ref'), false, 'після дії довідника в запиті немає');
+      P.ok(P.admin('bootstrap', { _ref: FAKE_REF }));
+      P.ok(P.admin('settings_save', { values: { company: 'ТОВ' }, _ref: FAKE_REF }));
+      P.ok(P.admin('batch', { _ref: FAKE_REF, ops: [{ op_id: 1, action: 'ping', _ref: FAKE_REF }, { op_id: 2, action: 'staff_sync', _ref: FAKE_REF }] }));
+      assert.equal(login(P, 'E-101', '0427').ok, true);
+      // "__proto__" у JSON (POST і резервний GET): «успадкований» _ref до ядра теж не доходить
+      const evil = (action) => '{"action":"' + action + '","token":' + JSON.stringify(P.token) + ',"admin":' + JSON.stringify(P.pin) +
+        ',"__proto__":{"_ref":' + JSON.stringify(FAKE_REF) + '}}';
+      assert.equal(JSON.parse(P.G.doPost({ postData: { contents: evil('history'), type: 'text/plain' }, parameter: {} }).getContent()).ok, true);
+      assert.equal(JSON.parse(P.G.doGet({ parameter: { payload: evil('dashboard') } }).getContent()).ok, true);
+      assert.equal(JSON.parse(P.G.doGet({ parameter: { payload: evil('recompute') } }).getContent()).ok, true);
+    } finally { P.G.LinesCore.createApp = real; }
+    const sync = seen.filter((x) => x.action === 'staff_sync');
+    assert.equal(sync.length, 1);
+    assert.deepEqual(sync[0].ref, { id: REF.id, rows: 14 }, 'справжній довідник: рядок-назва, заголовки і 12 людей');
+    const rest = seen.filter((x) => x.action !== 'staff_sync');
+    assert.deepEqual([...new Set(rest.map((x) => x.action))].sort(), ['batch', 'bootstrap', 'dashboard', 'history', 'login', 'recompute', 'settings_save']);
+    for (const x of rest) {
+      assert.equal(x.own, false, x.action + ': _ref до ядра не дійшов');
+      assert.equal(x.ref, null, x.action);
+      if (x.ops) assert.deepEqual(x.ops, [false, false], 'операції пакета — без _ref');
+    }
+  });
+});
+
+/* ================================================================== v1.2: staff_sync */
+
+describe('staff_sync: «Оновити зараз» — довідник читає сам сервер', () => {
+  test('підключення: у «Персонал» — лише дозволені стовпці; зміни довідника (новий PIN, звільнення, роль, нова людина) → «Персонал»; «Лінії» зберігаються', () => {
+    const P = refReady();
+    assert.deepEqual({ ...P.sync, issues: P.sync.issues.length, synced_at: undefined, note: undefined },
+      { ok: true, total: 12, active: 11, added: 11, updated: 0, deactivated: 0, with_pin: 9, can_use: 10, can_admin: 2, issues: 0, issues_total: 0, synced_at: undefined, note: undefined });
+    assert.equal(P.sync.synced_at, new Date(NOW).toISOString());
+    assert.match(P.sync.note, /^Оновлено 25\.09\.2026 09:00\. Активних працівників: 11, з PIN: 9\. Додано: 11, змінено: 0, вимкнено: 0\.$/);
+    assert.equal(setting(P, 'staff_sync_note'), P.sync.note);
+    assert.equal(setting(P, 'staff_synced_at'), P.sync.synced_at);
+    assert.equal(P.I.calls.openById, 1, 'довідник відкрито один раз — лише для читання');
+    // аркуш «Персонал»: люди з довідника; PIN — тільки ключований хеш
+    assert.equal(P.rows('staff').length, 11);
+    assert.equal(P.row('staff', 'E-112'), undefined, 'звільненого, якого в «Персонал» не було, не додано');
+    for (const x of REF.people.filter((q) => q.active)) {
+      const row = P.row('staff', x.id);
+      assert.deepEqual([row['ПІБ'], row['ПІБ коротко'], row['Посада'], row['Підрозділ'], row['ID посади'], row['Ролі доступу'], row['Email'], row['PIN'], row['Джерело'], row['Активний'], row['Лінії']],
+        [x.name, x.short_name, x.position, x.department, x.pos_id, x.roles.join(' '), x.email, '', 'Довідник', true, ''], x.id);
+      assert.equal(/^[0-9a-f]{64}$/.test(row['PIN (хеш)']), x.has_pin, x.id + ': хеш PIN');
+      if (!x.has_pin) assert.equal(row['PIN (хеш)'], '', x.id);
+      assert.equal(row['Оновлено з довідника'].toISOString(), new Date(NOW).toISOString(), x.id);
+      // «Роль в обліку» — лише для показу: за текстом посади; хто має доступ до «Керівництва» — «Керівник»
+      assert.equal(row['Роль в обліку'], { 'POS-010': 'Оператор', 'POS-020': 'Наладчик', 'POS-030': 'Керівник', 'POS-040': 'Механік', 'POS-050': 'Керівник', 'POS-060': 'Оператор' }[x.pos_id], x.id);
+    }
+    // примітка на аркуші: список веде довідник
+    const ST = P.sheet('staff');
+    assert.match(ST.noteAt(1, ST.col('ID')), /Персонал підключено до довідника підприємства/);
+    assert.match(ST.noteAt(1, ST.col('ID')), /редагують лише стовпець «Лінії»/);
+    // застосунок: керівник бачить усіх активних, планшет — тих, хто може працювати на лініях
+    const b = P.ok(P.admin('bootstrap')), t = P.ok(P.call('bootstrap'));
+    assert.equal(b.settings.staff_ref, true);
+    assert.equal(t.settings.staff_ref, true);
+    for (const x of REF.people.filter((q) => q.active)) {
+      const s = b.staff.find((q) => q.id === x.id);
+      assert.deepEqual([s.has_pin, s.can_use, s.can_admin, s.source, s.roles], [x.has_pin, x.can_use, x.can_admin, 'ref', x.roles.join(' ')], x.id);
+      assert.equal(t.staff.some((q) => q.id === x.id), x.can_use, x.id + ': у списку планшета');
+    }
+    assert.equal(t.staff.length, 10);
+    // у застосунку для людей із довідника змінюються лише «Лінії»
+    P.save('lines', { id: 'L1', name: 'Лінія 1' });
+    P.ok(P.admin('save', { table: 'staff', row: { id: 'E-101', line_ids: 'L1', name: 'Інше імʼя', pin: '9999', role: 'manager' } }));
+    assert.equal(P.row('staff', 'E-101')['Лінії'], 'L1');
+    assert.equal(P.row('staff', 'E-101')['ПІБ'], refPerson('E-101').name);
+    assert.equal(P.row('staff', 'E-101')['PIN'], '');
+    assert.equal(P.admin('save', { table: 'staff', row: { id: 'NEW1', name: 'Нова Людина', role: 'manager', pin: '1111' } }).error, 'BAD_REQUEST');
+    assert.equal(P.admin('remove', { table: 'staff', id: 'E-101' }).error, 'BAD_REQUEST');
+    assert.equal(login(P, 'E-101', '9999').error, 'BAD_PIN');
+    // зміни в довіднику
+    P.advance(30 * MIN);
+    editRef(P, {
+      'E-101': { pin: '8642' },                                  // новий PIN
+      'E-102': { status: 'Звільнений' },                         // звільнено
+      'E-103': { name: 'Вигадана-Нова Марія Іванівна' },         // змінила прізвище
+      'E-106': { roles_del: '' }                                 // повернули роль керівника
+    }, [{ id: 'E-201', name: 'Новенький Тарас Демович', short_name: 'Новенький Т. Д.', pos_id: 'POS-020', status: 'Активний', email: '', pin: '2020',
+      roles_add: '', roles_del: '', phone: 'TEL-FAKE-000-00-21', birth: 'DOB-FAKE-1900-01-21', password: 'PASSWORD-FAKE-21-do-not-use' }]);
+    const r = P.ok(P.admin('staff_sync'));
+    assert.deepEqual([r.total, r.active, r.added, r.updated, r.deactivated, r.with_pin, r.can_use, r.can_admin, r.issues_total], [13, 11, 1, 3, 1, 9, 10, 3, 0]);
+    assert.equal(P.I.calls.openById, 2);
+    assert.equal(r.synced_at, P.iso());
+    assert.equal(setting(P, 'staff_synced_at'), P.iso());
+    assert.match(setting(P, 'staff_sync_note'), /^Оновлено 25\.09\.2026 09:30\. Активних працівників: 11, з PIN: 9\. Додано: 1, змінено: 3, вимкнено: 1\.$/);
+    assert.equal(login(P, 'E-101', '0427', 'T7').error, 'BAD_PIN', 'старий PIN уже не діє');
+    assert.equal(P.ok(login(P, 'E-101', '8642', 'T7')).level, 'pin');
+    assert.equal(P.row('staff', 'E-101')['Лінії'], 'L1', '«Лінії» зберігаються');
+    assert.equal(login(P, 'E-102', '2468', 'T7').error, 'NOT_FOUND', 'звільнений увійти не може');
+    const gone = P.row('staff', 'E-102');
+    assert.deepEqual([gone['Активний'], gone['PIN (хеш)'], gone['ПІБ']], [false, '', refPerson('E-102').name], 'рядок лишається (на нього посилаються журнали), хеш PIN стерто');
+    assert.equal(P.row('staff', 'E-103')['ПІБ'], 'Вигадана-Нова Марія Іванівна');
+    assert.equal(P.ok(login(P, 'E-106', '3344', 'T7')).admin, true);
+    assert.equal(P.ok(login(P, 'E-201', '2020', 'T7')).staff.position, 'Наладчик');
+    // людину прибрали з довідника зовсім → вимкнено; без змін → «Змін немає»
+    editRef(P, {}, [], ['E-107']);
+    const refSnap = () => JSON.stringify([P.ref.sheetNames(), P.ref.sheet(REF.sheets.employees).values(), P.ref.sheet(REF.sheets.positions).values()]);
+    const refBefore = refSnap();
+    const r2 = P.ok(P.admin('staff_sync'));
+    assert.deepEqual([r2.total, r2.active, r2.added, r2.updated, r2.deactivated], [12, 10, 0, 0, 1]);
+    assert.equal(P.row('staff', 'E-107')['Активний'], false);
+    assert.equal(login(P, 'E-107', '5566', 'T7').error, 'NOT_FOUND');
+    const r3 = P.ok(P.admin('staff_sync'));
+    assert.equal(r3.added + r3.updated + r3.deactivated, 0);
+    assert.match(r3.note, /Змін немає\.$/);
+    assert.equal(P.I.lock.held(), false);
+    // довідник сервер лише читає
+    assert.equal(refSnap(), refBefore);
+    assert.ok(!Object.keys(P.I.calls).some((k) => /^(setValues?|appendRow|clear\w*|insert\w*|delete\w*):_REF_/.test(k)), 'жодного запису в аркуші довідника');
+  });
+
+  test('зауваження до довідника: поганий PIN, невідома посада, повтор emp_id — у підсумку, без значення PIN; люди все одно потрапляють у «Персонал»', () => {
+    const P = refReady();
+    editRef(P, {
+      'E-101': { pin: '77x77' },                                 // не цифри
+      'E-102': { pin: '427', pin_number: true },                 // число, що втратило нуль на початку
+      'E-104': { pos_id: 'POS-999' }                             // посади немає в довіднику посад
+    }, [{ id: 'E-103', name: 'Повтор Ідентифікатора', short_name: '', pos_id: 'POS-010', status: 'Активний', email: '', pin: '6060', roles_add: '', roles_del: '' },
+      { id: 'E-300', name: 'Поштова Адреса Невірна', short_name: '', pos_id: 'POS-010', status: 'Активний', email: 'не-пошта', pin: '', roles_add: 'line.use', roles_del: '' }]);
+    const r = P.ok(P.admin('staff_sync'));
+    const by = (id) => r.issues.filter((x) => x.emp_id === id).map((x) => x.problem);
+    assert.deepEqual(by('E-101'), ['bad_pin']);
+    assert.deepEqual(by('E-102'), ['bad_pin']);
+    assert.deepEqual(by('E-104'), ['no_position']);
+    assert.deepEqual(by('E-103'), ['duplicate']);
+    assert.deepEqual(by('E-300'), ['bad_email']);
+    assert.equal(r.issues_total, r.issues.length);
+    assert.equal(r.issues_total, 5);
+    assert.match(r.note, /Зауважень: 5\.$/);
+    for (const x of r.issues) assert.match(x.text, /[А-Яа-яІіЇїЄє]{4}/, 'текст зауваження — українською');
+    const text = JSON.stringify(r);
+    assert.ok(!text.includes('77x77') && !pinInText(text, '427') && !pinInText(text, '6060'), 'значення PIN у зауваження не потрапляє');
+    assert.ok(!REF.sentinel.test(text));
+    // люди із зауваженнями працюють без PIN / без типових ролей
+    assert.equal(P.row('staff', 'E-101')['PIN (хеш)'], '');
+    assert.equal(P.ok(login(P, 'E-101')).level, 'none');
+    assert.equal(P.row('staff', 'E-104')['Ролі доступу'], '');
+    assert.equal(login(P, 'E-104', '13572468').error, 'NO_ACCESS');
+    assert.equal(P.row('staff', 'E-103')['ПІБ'], refPerson('E-103').name, 'діє перший рядок із таким emp_id');
+    assert.equal(P.row('staff', 'E-300')['Email'], '');
+    // pin_policy = required: без PIN не працює ніхто
+    P.ok(P.admin('settings_save', { values: { pin_policy: 'required' } }));
+    assert.equal(login(P, 'E-101').error, 'PIN_NOT_SET');
+    assert.equal(login(P, 'E-103').error, 'PIN_NOT_SET');
+    assert.equal(P.ok(login(P, 'E-105', '1122')).level, 'pin');
+  });
+
+  test('помилки довідника: без доступу, видалено, немає аркуша, немає стовпця, жодного активного → BAD_REQUEST українською, причина в staff_sync_note, «Персонал» не змінюється', () => {
+    const P = refReady();
+    const before = staffCells(P), syncedAt = setting(P, 'staff_synced_at');
+    const full = refDemoSheets();
+    P.advance(20 * MIN);
+    const fail = (what, re, params) => {
+      const logsAt = P.I.logs.length;
+      const r = P.admin('staff_sync', params);
+      assert.equal(r.ok, false, what);
+      assert.equal(r.error, 'BAD_REQUEST', what);
+      assert.match(r.message, re, what);
+      assert.match(r.message, /[А-Яа-яІіЇїЄє]{5}/, what + ': українською');
+      assert.doesNotMatch(r.message, /Document|permission|Exception|is missing|undefined/, what + ': без сирого тексту Google');
+      assert.deepEqual(Object.keys(r).sort(), ['error', 'message', 'ok'], what + ': нічого зайвого у відповіді');
+      assert.equal(staffCells(P), before, what + ': «Персонал» не змінено');
+      assert.equal(setting(P, 'staff_synced_at'), syncedAt, what + ': час останнього вдалого оновлення той самий');
+      const note = setting(P, 'staff_sync_note');
+      assert.match(note, /^Не оновлено 25\.09\.2026 09:20: /, what);
+      assert.ok(note.includes(r.message.slice(0, 80)), what + ': причина — в налаштуваннях');
+      assert.equal(P.ok(P.admin('bootstrap')).settings.staff_sync_note, note, what + ': керівник бачить причину в застосунку');
+      assert.equal(P.ok(login(P, 'E-101', '0427')).level, 'pin', what + ': люди працюють із попередніми даними');
+      assert.equal(P.I.lock.held(), false, what);
+      // у журналі виконання — лише текст помилки: жодних імен, PIN чи рядків довідника
+      const logText = P.I.logs.slice(logsAt).map((l) => l.text).join('\n');
+      assertNoSecrets(P, logText, what + ': журнал');
+      assert.ok(!REF.people.some((x) => logText.includes(x.name) || logText.includes(x.short_name)), what + ': імена в журналі');
+      return r;
+    };
+    // 1) немає доступу
+    P.ref.setAccess(false);
+    fail('немає доступу', /таблицю не знайдено або до неї немає доступу.*право перегляду обліковому запису, від імені якого працює скрипт/);
+    P.ref.setAccess(true);
+    // 2) немає аркуша посад / працівників (перейменували)
+    P.ref.renameSheet('_REF_Positions', 'Посади');
+    fail('немає аркуша посад', /немає аркуша «_REF_Positions»\. Перевірте назви аркушів у налаштуваннях/);
+    P.ref.renameSheet('Посади', '_REF_Positions');
+    P.ref.renameSheet('_REF_Employees', 'Люди');
+    fail('немає аркуша працівників', /немає аркуша «_REF_Employees»/);
+    P.ref.renameSheet('Люди', '_REF_Employees');
+    // 3) немає обовʼязкового стовпця (статус), порожній аркуш, заголовки нижче пʼятого рядка
+    P.ref.setSheet('_REF_Employees', full._REF_Employees.map((row, i) => (i === 0 ? row : row.filter((_, c) => c !== 4))));
+    fail('немає стовпця «Статус»', /аркуш «_REF_Employees»: немає стовпця «статус»/);
+    P.ref.setSheet('_REF_Employees', [['']]);
+    fail('порожній аркуш', /аркуш «_REF_Employees»/);
+    P.ref.setSheet('_REF_Employees', [['a'], ['b'], ['c'], ['d'], ['e'], ...full._REF_Employees.slice(1)]);
+    fail('заголовки надто низько', /аркуш «_REF_Employees»/);
+    P.ref.setSheet('_REF_Employees', full._REF_Employees);
+    P.ref.setSheet('_REF_Positions', full._REF_Positions.map((row) => row.slice(1)));
+    fail('аркуш посад без pos_id', /аркуш «_REF_Positions»/);
+    P.ref.setSheet('_REF_Positions', full._REF_Positions);
+    // 4) у довіднику не лишилося активних — схоже на помилку (зіпсований стовпець «Статус»): синхронізацію скасовано
+    P.ref.setSheet('_REF_Employees', full._REF_Employees.map((row, i) => (i < 2 ? row : row.map((v, c) => (c === 4 ? 'Звільнений' : v)))));
+    fail('жодного активного', /немає жодного активного працівника — синхронізацію скасовано/);
+    P.ref.setSheet('_REF_Employees', full._REF_Employees);
+    // 5) таблицю довідника видалено
+    P.ref.remove();
+    fail('таблицю видалено', /таблицю не знайдено або до неї немає доступу/);
+    // довідник повернули → усе оновлюється, причина зникає
+    P.ref = addRef(P);
+    const ok = P.ok(P.admin('staff_sync'));
+    assert.equal(ok.added + ok.updated + ok.deactivated, 0);
+    assert.match(setting(P, 'staff_sync_note'), /^Оновлено 25\.09\.2026 09:20\./);
+    assert.equal(setting(P, 'staff_synced_at'), P.iso());
+    assert.equal(staffCells(P), before);
+    // force: керівник підтвердив — справді всіх вимкнути
+    P.ref.setSheet('_REF_Employees', full._REF_Employees.map((row, i) => (i < 2 ? row : row.map((v, c) => (c === 4 ? 'Звільнений' : v)))));
+    const all = P.ok(P.admin('staff_sync', { force: true }));
+    assert.deepEqual([all.active, all.deactivated], [0, 11]);
+    assert.equal(login(P, 'E-101', '0427').error, 'NOT_FOUND');
+    assert.equal(P.ok(P.admin('admin_check')).ok, true, 'аварійний PIN власника лишається');
+  });
+
+  test('ручний режим і сміття в налаштуваннях: staff_sync відхилено зрозумілим текстом; адресу сервер розпізнає сам', () => {
+    const P = ready();
+    configure(P);
+    const before = staffCells(P);
+    let r = P.admin('staff_sync');
+    assert.equal(r.error, 'BAD_REQUEST');
+    assert.equal(r.message, 'Довідник персоналу не підключено — вкажіть його адресу в налаштуваннях');
+    assert.equal(P.I.calls.openById, undefined);
+    // власник вписав у клітинку staff_source не адресу → режим лишається ручним
+    const S = P.sheet('settings'), at = P.rows('settings').findIndex((x) => x['Параметр'] === 'staff_source') + 2;
+    S.type(at, 2, 'десь на Диску');
+    r = P.admin('staff_sync');
+    assert.equal(r.error, 'BAD_REQUEST');
+    assert.match(r.message, /Довідник персоналу не підключено/);
+    assert.equal(P.ok(P.call('bootstrap')).settings.staff_ref, false);
+    assert.equal(P.I.calls.openById, undefined);
+    assert.equal(staffCells(P), before);
+    // readStaffRef_: адресу не розпізнано / порожня назва аркуша — зрозумілі помилки (не виняток Google)
+    const bad = (S2) => { try { P.G.readStaffRef_(S2); } catch (e) { return String(e.message); } return ''; };
+    assert.match(bad({ staff_source: 'десь на Диску', staff_ref_employees: 'A', staff_ref_positions: 'B' }), /Адресу довідника персоналу не розпізнано — вкажіть посилання на Google-таблицю довідника або її ID/);
+    assert.match(bad({ staff_source: '', staff_ref_employees: 'A', staff_ref_positions: 'B' }), /Адресу довідника персоналу не розпізнано/);
+    assert.equal(P.I.calls.openById, undefined, 'без адреси таблицю не відкриваємо');
+    addRef(P);
+    assert.match(bad({ staff_source: REF.id, staff_ref_employees: '', staff_ref_positions: '_REF_Positions' }), /немає аркуша «»/);
+    assert.match(bad({ staff_source: REF.url, staff_ref_employees: '_REF_Employees', staff_ref_positions: 'Інший' }), /немає аркуша «Інший»/);
+    // вдале читання: значення двох аркушів і звідки їх узято — більше нічого
+    const ref = J(P.G.readStaffRef_({ staff_source: REF.url + '#gid=5', staff_ref_employees: '_REF_Employees', staff_ref_positions: '_REF_Positions' }));
+    assert.deepEqual(Object.keys(ref).sort(), ['employees', 'id', 'positions', 'sheets']);
+    assert.equal(ref.id, REF.id);
+    assert.deepEqual(ref.sheets, ['_REF_Employees', '_REF_Positions']);
+    assert.equal(ref.employees.length, 14);
+    assert.equal(ref.positions.length, 7);
+    // збій Google Таблиць (не «немає доступу») — окремий текст: спробувати ще раз
+    const real = P.G.SpreadsheetApp;
+    P.G.SpreadsheetApp = { openById() { throw new Error('Service Spreadsheets timed out while accessing document with id ' + REF.id + '.'); } };
+    try {
+      assert.match(bad({ staff_source: REF.id, staff_ref_employees: 'A', staff_ref_positions: 'B' }), /збій Google Таблиць\) — спробуйте ще раз за хвилину/);
+    } finally { P.G.SpreadsheetApp = real; }
+  });
+
+  test('налаштування довідника змінилися, поки сервер його читав → запис скасовано («повторіть спробу»)', () => {
+    const P = refReady();
+    const before = staffCells(P), real = P.G.readStaffRef_;
+    const S = P.sheet('settings'), at = P.rows('settings').findIndex((x) => x['Параметр'] === 'staff_ref_positions') + 2;
+    editRef(P, { 'E-101': { pin: '8642' } });
+    // інший керівник (або власник у таблиці) міняє назву аркуша саме під час читання довідника
+    P.G.readStaffRef_ = function (S0) { const ref = real(S0); S.type(at, 2, 'Посади-2'); return ref; };
+    let r;
+    try { r = P.admin('staff_sync'); } finally { P.G.readStaffRef_ = real; }
+    assert.equal(r.error, 'BAD_REQUEST');
+    assert.equal(r.message, 'Налаштування довідника персоналу щойно змінилися — повторіть спробу');
+    assert.equal(staffCells(P), before, 'прочитане за старими налаштуваннями не записано');
+    assert.equal(P.I.lock.held(), false);
+    S.type(at, 2, '_REF_Positions');
+    assert.equal(P.ok(P.admin('staff_sync')).updated, 1);
+  });
+});
+
+/* ================================================================== v1.2: settings_save і довідник */
+
+describe('settings_save: підключення довідника персоналу', () => {
+  test('нова адреса: сервер спершу читає довідник — не прочитав або довідник не годиться → BAD_REQUEST і нічого не збережено', () => {
+    const P = ready();
+    configure(P);
+    P.save('staff', { id: 'S2', name: 'Ірина Майстер', role: 'manager', pin: '2580' });
+    const before = staffCells(P), settingsBefore = JSON.stringify(P.sheet('settings').values());
+    const same = (what) => {
+      assert.equal(JSON.stringify(P.sheet('settings').values()), settingsBefore, what + ': аркуш «Налаштування» не змінено');
+      assert.equal(staffCells(P), before, what + ': «Персонал» не змінено');
+      assert.equal(P.ok(P.call('bootstrap')).settings.staff_ref, false, what);
+      assert.equal(P.I.lock.held(), false, what);
+    };
+    const save = (values) => P.admin('settings_save', { values });
+    // не адреса — перевірка самого значення (до читання)
+    let r = save({ staff_source: 'десь на Диску', company: 'ТОВ «Нове»' });
+    assert.equal(r.error, 'BAD_REQUEST');
+    assert.match(r.message, /Вкажіть посилання на Google-таблицю довідника або її ID/);
+    assert.equal(P.I.calls.openById, undefined);
+    same('не адреса');
+    // інше некоректне значення в тому самому запиті — теж до читання
+    r = save({ staff_source: REF.url, digest_hour: 77 });
+    assert.equal(r.error, 'BAD_REQUEST');
+    assert.equal(P.I.calls.openById, undefined, 'довідник не читаємо, доки значення не пройшли перевірку');
+    same('некоректна година');
+    // таблиці немає / немає доступу
+    r = save({ staff_source: REF.url, company: 'ТОВ «Нове»' });
+    assert.equal(r.error, 'BAD_REQUEST');
+    assert.match(r.message, /Не вдалося відкрити довідник персоналу: таблицю не знайдено або до неї немає доступу/);
+    assert.equal(P.I.calls.openById, 1);
+    same('таблиці немає');
+    P.ref = addRef(P);
+    P.ref.setAccess(false);
+    r = save({ staff_source: REF.id });
+    assert.match(r.message, /немає доступу/);
+    same('немає доступу');
+    P.ref.setAccess(true);
+    // немає аркуша (назву вказано в тому самому запиті — повідомлення називає саме її)
+    r = save({ staff_source: REF.url, staff_ref_employees: 'Працівники' });
+    assert.equal(r.error, 'BAD_REQUEST');
+    assert.match(r.message, /немає аркуша «Працівники»/);
+    same('немає аркуша');
+    // немає стовпця
+    const full = refDemoSheets();
+    P.ref.setSheet('_REF_Employees', full._REF_Employees.map((row, i) => (i === 0 ? row : row.filter((_, c) => c !== 0))));
+    r = save({ staff_source: REF.url, company: 'ТОВ «Нове»' });
+    assert.equal(r.error, 'BAD_REQUEST');
+    assert.match(r.message, /аркуш «_REF_Employees»: у перших пʼяти рядках немає заголовка «emp_id»/);
+    same('немає стовпця emp_id');
+    P.ref.setSheet('_REF_Employees', full._REF_Employees.map((row, i) => (i === 0 ? row : row.filter((_, c) => c !== 1))));
+    r = save({ staff_source: REF.url });
+    assert.match(r.message, /аркуш «_REF_Employees»: немає стовпця «піб повне»/);
+    same('немає стовпця ПІБ');
+    P.ref.setSheet('_REF_Employees', full._REF_Employees);
+    // без прав керівника довідник навіть не читається
+    const opens = P.I.calls.openById;
+    assert.equal(P.call('settings_save', { values: { staff_source: REF.url } }).error, 'ADMIN_REQUIRED');
+    assert.equal(as(P, P.ok(login(P, 'S1')).token, 'settings_save', { values: { staff_source: REF.url } }).error, 'ADMIN_REQUIRED');
+    assert.equal(P.I.calls.openById, opens);
+    // зайняте блокування → LOCKED, нічого не збережено
+    P.I.lock.hold();
+    assert.equal(save({ staff_source: REF.url }).error, 'LOCKED');
+    P.I.lock.release();
+    same('LOCKED');
+    // ручні люди працюють, як працювали
+    assert.equal(P.ok(login(P, 'S2', '2580')).admin, true);
+  });
+
+  test('вдале підключення: адреса, списки ролей і назви аркушів з того самого запиту діють одразу; відповідь містить staff_sync', () => {
+    const P = ready();
+    configure(P);
+    P.save('staff', { id: 'S2', name: 'Ірина Майстер', role: 'manager', pin: '2580', email: 'manual.boss@example.com' });
+    const book = addRef(P);
+    book.renameSheet('_REF_Employees', 'Працівники');
+    const mgr = P.ok(login(P, 'S2', '2580')).token;                // керівник із ручного списку підключає довідник особисто
+    const r = P.ok(as(P, mgr, 'settings_save', { values: { staff_source: ' ' + REF.url + ' ', staff_ref_employees: 'Працівники', roles_admin: 'mech.admin', company: 'ТОВ «Довідник»' } }));
+    assert.deepEqual(Object.keys(r).sort(), ['ok', 'settings', 'staff_sync']);
+    assert.deepEqual([r.staff_sync.ok, r.staff_sync.total, r.staff_sync.active, r.staff_sync.added, r.staff_sync.with_pin, r.staff_sync.can_use, r.staff_sync.can_admin, r.staff_sync.issues_total],
+      [true, 12, 11, 11, 9, 10, 1, 0], 'ролі керівника — уже за новим списком roles_admin');
+    assert.equal(r.staff_sync.synced_at, P.iso());
+    assert.equal(r.settings.staff_source, REF.url);
+    assert.equal(r.settings.staff_ref, true);
+    assert.equal(r.settings.staff_ref_employees, 'Працівники');
+    assert.equal(r.settings.roles_admin, 'mech.admin');
+    assert.equal(r.settings.company, 'ТОВ «Довідник»');
+    assert.equal(r.settings.staff_sync_note, r.staff_sync.note);
+    assert.equal(setting(P, 'staff_source'), REF.url);
+    assert.equal(setting(P, 'company'), 'ТОВ «Довідник»');
+    assert.equal(P.I.calls.openById, 1);
+    assertClean(P, r, 'settings_save + довідник');
+    // режим довідника: ручні люди більше не діють (і токен ручного керівника — теж), люди з довідника — діють
+    assert.equal(P.rows('staff').length, 2 + 11);
+    assert.equal(P.row('staff', 'S2')['Джерело'], 'Вручну');
+    assert.equal(as(P, mgr, 'admin_check').error, 'ADMIN_REQUIRED');
+    assert.equal(login(P, 'S2', '2580').error, 'NOT_FOUND');
+    assert.equal(P.ok(login(P, 'E-109', '7788')).admin, true);
+    assert.equal(P.ok(login(P, 'E-105', '1122')).admin, false, 'line.admin уже не в roles_admin');
+    const ST = P.sheet('staff');
+    assert.match(ST.noteAt(1, ST.col('ID')), /Персонал підключено до довідника/);
+    // те саме значення адреси ще раз (і інші параметри) — звичайне збереження: довідник не читається
+    let r2 = P.ok(P.admin('settings_save', { values: { staff_source: REF.url, warn_days: 5 } }));
+    assert.equal('staff_sync' in r2, false);
+    assert.equal(P.I.calls.openById, 1);
+    r2 = P.ok(P.admin('settings_save', { values: { staff_source: REF.id } }));     // той самий довідник, записаний як ID
+    assert.equal(P.I.calls.openById, 1);
+    assert.equal(setting(P, 'staff_source'), REF.id);
+    // зміна списку ролей без адреси — звичайне збереження; права людей міняються одразу (ролі зберігаються в «Персонал»)
+    r2 = P.ok(P.admin('settings_save', { values: { roles_admin: 'line.admin mech.admin admin' } }));
+    assert.equal('staff_sync' in r2, false);
+    assert.equal(P.I.calls.openById, 1);
+    assert.equal(P.ok(login(P, 'E-105', '1122')).admin, true);
+    // зміна назви аркуша при підключеному довіднику: спершу читання за новою назвою
+    let r3 = P.admin('settings_save', { values: { staff_ref_positions: 'Посади', company: 'ТОВ «Інше»' } });
+    assert.equal(r3.error, 'BAD_REQUEST');
+    assert.match(r3.message, /немає аркуша «Посади»/);
+    assert.equal(setting(P, 'staff_ref_positions'), '_REF_Positions');
+    assert.equal(setting(P, 'company'), 'ТОВ «Довідник»');
+    assert.doesNotMatch(setting(P, 'staff_sync_note'), /Не оновлено/, 'невдала спроба змінити налаштування — не збій синхронізації');
+    book.renameSheet('_REF_Positions', 'Посади');
+    r3 = P.ok(P.admin('settings_save', { values: { staff_ref_positions: 'Посади' } }));
+    assert.equal(r3.staff_sync.total, 12);
+    assert.equal(r3.staff_sync.added + r3.staff_sync.updated + r3.staff_sync.deactivated, 0);
+    assert.equal(setting(P, 'staff_ref_positions'), 'Посади');
+    // порожня назва аркуша = типова назва (якої в цьому довіднику вже немає) → відмова
+    r3 = P.admin('settings_save', { values: { staff_ref_positions: '' } });
+    assert.match(r3.message, /немає аркуша «_REF_Positions»/);
+    assert.equal(setting(P, 'staff_ref_positions'), 'Посади');
+    // інший довідник (інша таблиця) — підключається так само, людей старого вимкнено
+    const other = P.I.addSpreadsheet({ id: '1OTHERrefFAKE000000000000000000000000000000ab', sheets: {
+      'Працівники': [['emp_id', 'ПІБ повне', 'Статус', 'pos_id', 'PIN'], ['N-1', 'Інший Довідник Тестович', 'активний', 'P1', '4321']],
+      'Посади': [['pos_id', 'Назва посади', 'Ролі типові'], ['P1', 'Начальник зміни', 'line.use line.admin']] } });
+    const r4 = P.ok(P.admin('settings_save', { values: { staff_source: other.url } }));
+    assert.deepEqual([r4.staff_sync.total, r4.staff_sync.active, r4.staff_sync.added, r4.staff_sync.deactivated, r4.staff_sync.can_admin], [1, 1, 1, 11, 1]);
+    assert.equal(login(P, 'E-109', '7788').error, 'NOT_FOUND');
+    assert.equal(P.ok(login(P, 'N-1', '4321')).admin, true);
+  });
+
+  test('очищення адреси → назад до ручного ведення: просто зберігається, довідник не читається; примітка з аркуша зникає', () => {
+    const P = refReady();
+    P.save('lines', { id: 'L1', name: 'Лінія 1' });
+    const tok = tokenOf(P, 'E-109');
+    const opens = P.I.calls.openById;
+    P.ref.setAccess(false);                                      // довідник зник — саме тому повертаються до ручного ведення
+    const r = P.ok(as(P, tok, 'settings_save', { values: { staff_source: '' } }));
+    assert.equal('staff_sync' in r, false);
+    assert.equal(r.settings.staff_ref, false);
+    assert.equal(r.settings.staff_source, '');
+    assert.equal(P.I.calls.openById, opens);
+    assert.equal(setting(P, 'staff_source'), '');
+    const ST = P.sheet('staff');
+    assert.equal(ST.noteAt(1, ST.col('ID')) || '', '');
+    // люди з довідника в ручному режимі не діють (рядки лишаються); далі — аварійний PIN власника і ручний список
+    assert.equal(P.rows('staff').length, 11);
+    assert.equal(as(P, tok, 'admin_check').error, 'ADMIN_REQUIRED');
+    assert.equal(login(P, 'E-109', '7788').error, 'NOT_FOUND');
+    assert.equal(P.ok(P.call('bootstrap')).staff.length, 0);
+    assert.equal(P.admin('staff_sync').error, 'BAD_REQUEST');
+    P.save('staff', { id: 'S1', name: 'Олена Коваленко', role: 'operator', line_ids: 'L1', pin: '1111' });
+    assert.equal(P.ok(login(P, 'S1', '1111')).level, 'pin');
+    assert.equal(P.admin('save', { table: 'staff', row: { id: 'E-101', name: 'Правка рядка довідника' } }).error, 'BAD_REQUEST');
+    // … і знову підключили: ті самі рядки оживають, ручні — ні
+    P.ref.setAccess(true);
+    const again = P.ok(P.admin('settings_save', { values: { staff_source: REF.url } })).staff_sync;
+    assert.deepEqual([again.active, again.added, again.updated, again.deactivated], [11, 0, 0, 0]);
+    assert.equal(P.ok(login(P, 'E-109', '7788')).admin, true);
+    assert.equal(login(P, 'S1', '1111').error, 'NOT_FOUND');
+    assert.match(ST.noteAt(1, ST.col('ID')), /Персонал підключено до довідника/);
+  });
+});
+
+/* ================================================================== v1.2: задачі, setup і меню з довідником */
+
+describe('довідник персоналу: щогодинна задача, setup, меню, отримувачі листів', () => {
+  test('hourlyJob: спершу персонал із довідника (у результаті й журналі — лише числа); зламаний довідник не зупиняє перевірку строків ТО', () => {
+    const P = refReady();
+    P.save('lines', { id: 'L1', name: 'Лінія фасування №1' });
+    P.save('rules', { id: 'R1', line_id: 'L1', title: 'ТО-1 фасувального автомата', work_type: 'to', interval_days: 30 });
+    P.ok(P.admin('settings_save', { values: { manager_emails: 'boss@example.com' } }));
+    // ручний режим: задача довідник не чіпає
+    const M = ready();
+    assert.equal('staff_sync' in J(M.G.hourlyJob()), false);
+    assert.equal(M.I.calls.openById, undefined);
+    // зміна в довіднику доходить сама — без дій керівника
+    editRef(P, { 'E-101': { pin: '8642' }, 'E-103': { status: 'Звільнений' } });
+    P.advance(HOUR);
+    let logsAt = P.I.logs.length;
+    let r = J(P.G.hourlyJob());
+    assert.deepEqual(r.staff_sync, { ok: true, total: 12, active: 10, added: 0, updated: 1, deactivated: 1, with_pin: 9, can_use: 9, can_admin: 2, issues: 0 });
+    assert.equal(P.ok(login(P, 'E-101', '8642')).level, 'pin');
+    assert.equal(login(P, 'E-103').error, 'NOT_FOUND');
+    assert.match(setting(P, 'staff_sync_note'), /^Оновлено 25\.09\.2026 10:00\./);
+    let logText = P.I.logs.slice(logsAt).map((l) => l.text).join('\n');
+    assert.match(logText, /hourlyJob: \{.*"staff_sync":\{"ok":true,"total":12/);
+    assert.ok(!REF.people.some((x) => logText.includes(x.name) || logText.includes(x.short_name)), 'у журналі задачі — без імен');
+    assertNoSecrets(P, logText, 'журнал задачі', [...REF_PINS, '8642']);
+    // довідник недоступний саме тоді, коли настав строк ТО
+    P.ref.setAccess(false);
+    P.advance(31 * DAY);
+    logsAt = P.I.logs.length;
+    r = J(P.G.hourlyJob());
+    assert.equal(r.ok, true);
+    assert.deepEqual(Object.keys(r.staff_sync).sort(), ['error', 'message', 'ok']);
+    assert.equal(r.staff_sync.ok, false);
+    assert.equal(r.staff_sync.error, 'BAD_REQUEST');
+    assert.match(r.staff_sync.message, /немає доступу/);
+    assert.deepEqual([r.due, r.alerts, r.sent, r.failed], [1, 1, 1, 0], 'перевірку строків виконано, лист надіслано');
+    const mail = P.I.mails.find((m) => /ТО-1 фасувального автомата/.test(m.subject + m.body + (m.htmlBody || '')));
+    assert.ok(mail, 'лист про строк ТО');
+    assert.equal(mail.to, 'boss@example.com,master.demo@example.com,mechanic.demo@example.com', 'manager_emails і люди з ролями roles_notify (email — з довідника)');
+    assert.match(setting(P, 'staff_sync_note'), /^Не оновлено 26\.10\.2026 \d\d:00: Не вдалося відкрити довідник персоналу/);
+    logText = P.I.logs.slice(logsAt).map((l) => l.text).join('\n');
+    assert.match(logText, /Персонал із довідника не оновлено: Не вдалося відкрити довідник персоналу/);
+    assertNoSecrets(P, logText, 'журнал задачі (збій)', [...REF_PINS, '8642']);
+    assert.equal(P.ok(login(P, 'E-101', '8642')).level, 'pin', 'люди працюють із попередніми даними');
+    // зіпсований довідник (немає стовпця) — теж не зупиняє; щойно полагодили — наступна година оновлює
+    P.ref.setAccess(true);
+    P.ref.setSheet('_REF_Employees', [['emp_id', 'ПІБ повне'], ['E-101', 'Хтось']]);
+    P.advance(HOUR);
+    r = J(P.G.hourlyJob());
+    assert.equal(r.ok, true);
+    assert.match(r.staff_sync.message, /немає стовпця/);
+    assert.equal(r.alerts, 0, 'сповіщення про той самий строк — один раз');
+    editRef(P);
+    P.advance(HOUR);
+    r = J(P.G.hourlyJob());
+    assert.equal(r.staff_sync.ok, true);
+    assert.equal(r.staff_sync.active, 10);
+    assert.equal(P.I.lock.held(), false);
+    // блокування зайняте: синхронізація не вдалася (LOCKED), сама задача — теж LOCKED (спробує наступної години)
+    P.I.lock.hold();
+    assert.equal(J(P.G.hourlyJob()).error, 'LOCKED');
+    P.I.lock.release();
+  });
+
+  test('setup() з підключеним довідником: оновлює персонал; довідник недоступний — setup завершується, причина — у підсумку', () => {
+    const P = refReady({ ui: true });
+    P.I.ui.alerts.length = 0;
+    editRef(P, { 'E-101': { pin: '8642' } });
+    let r = J(P.G.setup());
+    assert.equal(r.ok, true);
+    assert.deepEqual(r.staff_sync, { ok: true, total: 12, active: 11, added: 0, updated: 1, deactivated: 0, with_pin: 9, can_use: 10, can_admin: 2, issues: 0 });
+    assert.match(r.message, /Персонал із довідника: активних — 11, з PIN — 9, можуть працювати на лініях — 10, можуть відкривати «Керівництво» — 2\./);
+    assert.doesNotMatch(r.message, /Підключити довідник персоналу/, 'довідник уже підключено — кроку немає');
+    assert.equal(r.roles_copied, 0);
+    assert.deepEqual(r.generated, []);
+    assert.equal(P.I.ui.alerts.at(-1).title, 'Початкове налаштування');
+    assert.equal(P.I.ui.alerts.at(-1).prompt, r.message);
+    assert.equal(P.ok(login(P, 'E-101', '8642')).level, 'pin');
+    const ST = P.sheet('staff');
+    assert.match(ST.noteAt(1, ST.col('ID')), /Персонал підключено до довідника/);
+    assert.match(ST.noteAt(1, ST.col('PIN (хеш)')), /ключований хеш PIN/);
+    // у ручному режимі setup пропонує підключити довідник
+    assert.match(J(ready().G.setup()).message, /Якщо людей, ролі та PIN веде окрема таблиця-довідник підприємства — «Облік ліній → Підключити довідник персоналу»/);
+    // довідник недоступний
+    P.ref.setAccess(false);
+    r = J(P.G.setup());
+    assert.equal(r.ok, true);
+    assert.equal(r.staff_sync.ok, false);
+    assert.match(r.staff_sync.message, /немає доступу/);
+    assert.match(r.message, /Увага: персонал із довідника не оновлено\. Не вдалося відкрити довідник персоналу/);
+    assert.match(setting(P, 'staff_sync_note'), /^Не оновлено /);
+    assert.equal(P.rows('staff').length, 11);
+    assert.equal(P.ok(login(P, 'E-101', '8642')).level, 'pin');
+    // зіпсований довідник
+    P.ref.setAccess(true);
+    P.ref.renameSheet('_REF_Positions', 'Посади');
+    r = J(P.G.setup());
+    assert.equal(r.staff_sync.ok, false);
+    assert.match(r.message, /немає аркуша «_REF_Positions»/);
+    assert.equal(P.I.lock.held(), false);
+    assertNoSecrets(P, JSON.stringify(P.I.ui.alerts) + P.I.logs.map((l) => l.text).join('\n'), 'вікна й журнал setup', [...REF_PINS, '8642']);
+  });
+
+  test('меню «Підключити довідник персоналу»: запит адреси → читання → збереження → підсумок; «Скасувати», не адреса, помилка довідника — нічого не змінюють', () => {
+    const P = ready({ ui: true });
+    configure(P);
+    const ui = P.I.ui, before = staffCells(P);
+    const last = () => ui.alerts.at(-1);
+    ui.alerts.length = 0;
+    // «Скасувати» і закрите вікно
+    ui.reply(REF.url, 'CANCEL');
+    let r = J(P.G.connectStaffRef());
+    assert.deepEqual(r, { ok: false, cancelled: true });
+    assert.deepEqual(J(P.G.connectStaffRef()), { ok: false, cancelled: true }, 'вікно закрито без відповіді');
+    assert.equal(ui.alerts.length, 0);
+    assert.equal(ui.prompts.at(-1).title, 'Підключити довідник персоналу');
+    assert.equal(ui.prompts.at(-1).buttons, 'OK_CANCEL');
+    assert.match(ui.prompts.at(-1).prompt, /право перегляду довідника/);
+    // не адреса
+    ui.reply('десь на Диску');
+    r = J(P.G.connectStaffRef());
+    assert.equal(r.ok, false);
+    assert.equal(last().title, 'Довідник персоналу');
+    assert.match(last().prompt, /Це не схоже на адресу Google-таблиці/);
+    assert.equal(P.I.calls.openById, undefined);
+    // таблиці немає / немає доступу / немає аркуша / немає стовпця → вікно з причиною, нічого не збережено
+    ui.reply(REF.url);
+    r = J(P.G.connectStaffRef());
+    assert.equal(r.ok, false);
+    assert.match(last().prompt, /^Довідник не підключено\. Не вдалося відкрити довідник персоналу: таблицю не знайдено або до неї немає доступу/);
+    const book = addRef(P);
+    book.renameSheet('_REF_Positions', 'Посади');
+    ui.reply(REF.url);
+    assert.match(J(P.G.connectStaffRef()).message, /^Довідник не підключено\. У довіднику персоналу немає аркуша «_REF_Positions»/);
+    book.renameSheet('Посади', '_REF_Positions');
+    const full = refDemoSheets();
+    book.setSheet('_REF_Employees', full._REF_Employees.map((row, i) => (i === 0 ? row : row.filter((_, c) => c !== 4))));
+    ui.reply(REF.url);
+    r = J(P.G.connectStaffRef());
+    assert.equal(r.error, 'BAD_REQUEST');
+    assert.match(last().prompt, /^Довідник не підключено\. Довідник, аркуш «_REF_Employees»: немає стовпця «статус»/);
+    assert.equal(setting(P, 'staff_source'), '');
+    assert.equal(setting(P, 'staff_sync_note'), undefined, 'невдала спроба підключення нічого не записує');
+    assert.equal(staffCells(P), before);
+    assert.equal(P.ok(P.call('bootstrap')).settings.staff_ref, false);
+    // вдале підключення (адреса з пробілами; у довіднику — сім зауважень: показуємо перші пʼять)
+    const people = REF.people.map((x) => ({ ...x }));
+    for (const id of ['E-101', 'E-102', 'E-104', 'E-105', 'E-106', 'E-107', 'E-109']) people.find((x) => x.id === id).pin = '77x' + id.slice(-2);
+    const v = refDemoSheets(people);
+    book.setSheet('_REF_Employees', v._REF_Employees);
+    ui.reply('  ' + REF.url + '  ');
+    r = J(P.G.connectStaffRef());
+    assert.equal(r.ok, true, r.message);
+    assert.deepEqual(r.staff_sync, { ok: true, total: 12, active: 11, added: 11, updated: 0, deactivated: 0, with_pin: 2, can_use: 10, can_admin: 2, issues: 7 });
+    assert.equal('log' in r, false);
+    assert.equal(last().title, 'Довідник персоналу');
+    assert.equal(last().prompt, r.message);
+    assert.match(r.message, /^Довідник персоналу підключено\.\nАктивних працівників: 11 \(рядків у довіднику: 12\)\.\nЗ PIN: 2\.\nМожуть працювати на планшетах ліній: 10\.\nМожуть відкривати «Керівництво» \(власним PIN\): 2\.\nДодано: 11, змінено: 0, вимкнено: 0\./);
+    assert.match(r.message, /Зауваження до довідника \(7\):/);
+    assert.equal(r.message.split('\n').filter((x) => /^• /.test(x)).length, 5, 'перші пʼять зауважень');
+    assert.match(r.message, /\n• Демченко Олена Тестівна: PIN має бути з 4–8 цифр/);
+    assert.match(r.message, /… і ще 2\. Повний перелік — у застосунку: «Керівництво → Персонал»\./);
+    assert.match(r.message, /Далі персонал оновлюється сам щогодини; одразу — «Облік ліній → Оновити персонал з довідника»\.$/);
+    assert.doesNotMatch(r.message, /77x/, 'значення PIN у вікно не потрапляє');
+    assert.equal(setting(P, 'staff_source'), REF.url);
+    assert.equal(P.rows('staff').length, 1 + 11);
+    assert.match(P.sheet('staff').noteAt(1, 1), /Персонал підключено до довідника/);
+    assert.equal(P.ok(P.call('bootstrap')).settings.staff_ref, true);
+    assert.equal(P.I.lock.held(), false);
+    // «Оновити персонал з довідника»
+    book.setSheet('_REF_Employees', full._REF_Employees);
+    r = J(P.G.syncStaffNow());
+    assert.equal(r.ok, true);
+    assert.deepEqual(r.staff_sync, { ok: true, total: 12, active: 11, added: 0, updated: 7, deactivated: 0, with_pin: 9, can_use: 10, can_admin: 2, issues: 0 });
+    assert.equal(last().title, 'Персонал із довідника');
+    assert.match(last().prompt, /^Персонал оновлено з довідника\.\nАктивних працівників: 11 \(рядків у довіднику: 12\)\.\nЗ PIN: 9\./);
+    assert.doesNotMatch(last().prompt, /Зауваження/);
+    assert.equal(P.ok(login(P, 'E-105', '1122')).admin, true);
+    // ніхто не має потрібних ролей → попередження у вікні
+    P.ok(P.admin('settings_save', { values: { roles_use: 'nobody.use', roles_admin: 'nobody.admin' } }));
+    r = J(P.G.syncStaffNow());
+    assert.match(r.message, /Увага: ніхто не має ролі для роботи на лініях — перевірте параметр «roles_use»\./);
+    assert.match(r.message, /Увага: ніхто не має ролі для «Керівництва» — перевірте параметр «roles_admin» \(доти діє лише аварійний PIN\)\./);
+    P.ok(P.admin('settings_save', { values: { roles_use: 'line.use mech.use mech.admin shift.master', roles_admin: 'line.admin mech.admin admin' } }));
+    // помилка довідника → вікно з причиною; зайняте блокування → зрозумілий текст
+    book.setAccess(false);
+    r = J(P.G.syncStaffNow());
+    assert.equal(r.ok, false);
+    assert.match(last().prompt, /^Персонал не оновлено\. Не вдалося відкрити довідник персоналу/);
+    book.setAccess(true);
+    P.I.lock.hold();
+    r = J(P.G.syncStaffNow());
+    assert.equal(r.error, 'LOCKED');
+    assert.match(last().prompt, /^Персонал не оновлено\. Сервер зайнятий/);
+    ui.reply(REF.url);
+    assert.equal(J(P.G.connectStaffRef()).error, 'LOCKED');
+    P.I.lock.release();
+    // вікна не містять ні PIN, ні «чутливих» значень довідника
+    assertNoSecrets(P, JSON.stringify(ui.alerts) + JSON.stringify(ui.prompts), 'вікна меню');
+    // «Показати токен і PIN»: керівники входять особисто, показаний PIN — аварійний ключ власника; секрет підпису не показано
+    const s = J(P.G.showSecrets());
+    assert.match(s.message, /Керівники входять у розділ «Керівництво» особисто: обирають себе зі списку й вводять власний PIN/);
+    assert.match(s.message, /«PIN керівника», показаний тут, — аварійний ключ власника таблиці/);
+    assert.ok(s.message.includes(P.pin) && s.message.includes(P.token));
+    assert.ok(!JSON.stringify(s).includes(P.I.properties().AUTH_SECRET));
+    assert.deepEqual(Object.keys(s).sort(), ['message', 'ok', 'pin', 'token', 'url']);
+  });
+
+  test('меню без вікна (редактор, тригер): адреса — аргументом; у журнал виконання — лише числа, без імен; до setup — підказка', () => {
+    const N = project();
+    assert.match(J(N.G.connectStaffRef(REF.url)).message, /Спершу виконайте «Облік ліній → Початкове налаштування»/);
+    assert.match(J(N.G.syncStaffNow()).message, /Довідник персоналу не підключено\. Скористайтеся «Облік ліній → Підключити довідник персоналу»/);
+    const P = ready();
+    assert.match(J(P.G.connectStaffRef()).message, /Запустіть з меню таблиці «Облік ліній → Підключити довідник персоналу»/);
+    assert.match(J(P.G.connectStaffRef({})).message, /Запустіть з меню таблиці/, 'подія меню замість адреси');
+    assert.match(J(P.G.syncStaffNow()).message, /Довідник персоналу не підключено/);
+    const people = REF.people.map((x) => ({ ...x }));
+    people[0].pin = 'abc';
+    P.ref = addRef(P, { people });
+    const logsAt = P.I.logs.length;
+    let r = J(P.G.connectStaffRef(REF.id));
+    assert.equal(r.ok, true);
+    assert.equal(r.staff_sync.issues, 1);
+    assert.match(r.message, /• Демченко Олена Тестівна: PIN має бути/, 'у результаті (для вікна) — перелік зауважень');
+    r = J(P.G.syncStaffNow());
+    assert.equal(r.ok, true);
+    const logText = P.I.logs.slice(logsAt).map((l) => l.text).join('\n');
+    assert.match(logText, /Довідник персоналу: Довідник персоналу підключено\. Оновлено 25\.09\.2026 09:00\. Активних працівників: 11, з PIN: 8\. Додано: 11, змінено: 0, вимкнено: 0\. Зауважень: 1\./);
+    assert.match(logText, /Персонал із довідника: Оновлено 25\.09\.2026 09:00\. Активних працівників: 11, з PIN: 8\. Змін немає\. Зауважень: 1\./);
+    assert.ok(!REF.people.some((x) => logText.includes(x.name) || logText.includes(x.short_name) || logText.includes(x.id)), 'у журналі — без імен та ID людей');
+    assertNoSecrets(P, logText, 'журнал меню');
+    assert.equal(setting(P, 'staff_source'), REF.id);
+  });
+
+  test('отримувачі листів у режимі довідника: manager_emails і люди з ролями roles_notify; підказки називають довідник', () => {
+    const P = refReady({ ui: true });
+    const digestTo = () => {
+      const st = P.store(), app = P.G.LinesCore.createApp(st, P.G.gasEnv_());
+      const to = J(P.G.digestTo_(app));
+      assert.deepEqual(to, J(app.buildDigest()).to, 'digestTo_ = app.recipients(\'digest\') = buildDigest().to');
+      assert.deepEqual(to, J(app.recipients('digest')));
+      return to;
+    };
+    assert.deepEqual(digestTo().sort(), ['master.demo@example.com', 'mechanic.demo@example.com']);
+    assert.doesNotMatch(J(P.G.setup()).message, /manager_emails/, 'отримувачі є — setup не нагадує');
+    let r = J(P.G.sendDigestNow());
+    assert.equal(r.ok, true, r.message);
+    assert.deepEqual(r.to.slice().sort(), ['master.demo@example.com', 'mechanic.demo@example.com']);
+    // roles_notify змінили → лише головний механік; плюс manager_emails
+    P.ok(P.admin('settings_save', { values: { roles_notify: 'mech.admin', manager_emails: 'boss@example.com' } }));
+    assert.deepEqual(digestTo().sort(), ['boss@example.com', 'mechanic.demo@example.com']);
+    // нікого: підказка називає обидва місця — «manager_emails» і email у довіднику
+    P.ok(P.admin('settings_save', { values: { roles_notify: 'nobody.notify', manager_emails: '' } }));
+    assert.deepEqual(digestTo(), []);
+    const where = /«manager_emails» на аркуші «Налаштування» або email у довіднику персоналу людям, чия роль чи посада є в параметрі «roles_notify»/;
+    r = J(P.G.sendDigestNow());
+    assert.equal(r.ok, false);
+    assert.match(r.message, where);
+    const s = J(P.G.setup());
+    assert.match(s.message, /параметр «manager_emails»: адреси керівників через кому \(або email у довіднику персоналу людям, чия роль чи посада є в «roles_notify»\)/);
+    assert.doesNotMatch(s.message, /з посадою «Керівник» на аркуші «Персонал»/);
+    P.save('lines', { id: 'L1', name: 'Лінія 1' });
+    P.save('rules', { id: 'R2', line_id: 'L1', title: 'Змащення', interval_days: 7, last_done_date: P.iso(-10 * DAY) });
+    const h = J(P.G.hourlyJob());
+    assert.equal(h.sent, 0);
+    assert.match(h.errors[0], where);
+  });
+});
+
+/* ================================================================== v1.2: приватність */
+
+describe('ПРИВАТНІСТЬ: з довідника в таблицю застосунку й до клієнтів потрапляє лише дозволене', () => {
+  /* таблиця після «звичайного життя»: записи операторів і керівника, синхронізації, збій довідника, задачі, меню */
+  function lived() {
+    const P = refReady();
+    P.save('lines', { id: 'L1', name: 'Лінія фасування №1', kind: 'Фасувальна' });
+    P.save('items', { id: 'I1', line_id: 'L1', occasions: 'start', section: 'Огляд', text: 'Огородження справні', type: 'check', critical: true });
+    P.save('meters', { id: 'M1', line_id: 'L1', name: 'Вироблено, шт', unit_label: 'шт', mode: 'inc', ask_on_end: true });
+    P.save('rules', { id: 'R1', line_id: 'L1', title: 'ТО-1 фасувального автомата', work_type: 'to', interval_days: 30 });
+    P.save('rules', { id: 'R2', line_id: 'L1', title: 'Змащення ланцюга', interval_days: 7, last_done_date: P.iso(-10 * DAY) });   // прострочено → лист і запис у «Сповіщення»
+    P.ok(P.admin('save', { table: 'staff', row: { id: 'E-101', line_ids: 'L1' } }));
+    const op = P.ok(login(P, 'E-101', '0427'));
+    const mgr = P.ok(login(P, 'E-105', '1122'));
+    const out = { op, mgr };
+    out.checklist = P.ok(as(P, op.token, 'checklist', { id: 'c1', ts: P.iso(), line_id: 'L1', occasion: 'start', operator: 'Демченко О. Т.', staff_id: 'E-101',
+      answers: [{ item_id: 'I1', value: 'ok' }], then_event: { id: 'e1', state: 'run' } }, 'Планшет лінії 1'));
+    P.advance(HOUR);
+    out.event = P.ok(as(P, op.token, 'event', { id: 'e2', ts: P.iso(), line_id: 'L1', state: 'stop', reason: 'Очікування', operator: 'Демченко О. Т.', staff_id: 'E-101' }, 'Планшет лінії 1'));
+    out.work = P.ok(as(P, mgr.token, 'work', { id: 'w1', ts: P.iso(), line_id: 'L1', rule_id: 'R1', work_type: 'to', title: 'ТО-1 виконано',
+      performer: 'Пробний С. М.', performer_id: 'E-107', staff_id: 'E-105', duration_min: 30 }));
+    out.reading = P.ok(as(P, op.token, 'reading', { id: 'r1', ts: P.iso(), meter_id: 'M1', value: 1500, operator: 'Демченко О. Т.', staff_id: 'E-101' }, 'Планшет лінії 1'));
+    out.void = P.ok(as(P, mgr.token, 'void', { table: 'events', id: 'e2', note: 'Помилковий запис' }));
+    // невдалі входи (PIN — вірні PIN інших людей і просто невірні)
+    out.badPin = login(P, 'E-101', '1122', 'Планшет 2');
+    login(P, 'E-102', '0427', 'Планшет 2');
+    login(P, 'E-104', '4545', 'Планшет 2');
+    // синхронізації: зміни, зауваження, збій
+    editRef(P, { 'E-103': { pin: '0427' }, 'E-106': { pin: '33x44' } });        // у двох людей однаковий PIN; у одного — зіпсований
+    out.sync = P.ok(as(P, mgr.token, 'staff_sync'));
+    P.ref.setAccess(false);
+    out.syncFail = P.admin('staff_sync');
+    J(P.G.hourlyJob());
+    P.ref.setAccess(true);
+    P.advance(HOUR);
+    out.hourly = J(P.G.hourlyJob());
+    out.daily = J(P.G.dailyJob());
+    out.setup = J(P.G.setup());
+    out.menuSync = J(P.G.syncStaffNow());
+    out.plan = J(P.G.refreshPlan());
+    out.settings = P.ok(as(P, mgr.token, 'settings_save', { values: { company: 'ТОВ «Приватність»', manager_emails: 'boss@example.com' } }));
+    out.clear = P.ok(P.admin('settings_save', { values: { staff_source: '' } }));
+    out.connect = P.ok(P.admin('settings_save', { values: { staff_source: REF.url, staff_ref_employees: ' _REF_Employees ' } }));
+    assert.equal(out.connect.staff_sync.active, 11);
+    return { P, out };
+  }
+
+  test('кожна клітинка таблиці застосунку: жодного PIN, телефону, дати народження, пароля; хеші PIN — лише в стовпці «PIN (хеш)» аркуша «Персонал»', () => {
+    const { P } = lived();
+    const pins = [...REF_PINS, '33x44'];
+    const { cells, hashes } = assertCellsClean(P, pins);
+    assert.ok(cells > 250, 'перевірено клітинок: ' + cells);
+    assert.ok(P.I.sheetNames().length >= TABLES.length);
+    assert.equal(P.rows('events').length, 2);
+    assert.equal(P.rows('works').length, 1);
+    assert.ok(P.rows('notices').length >= 1);
+    // хеші: у кожного свій (ключ — секрет, людина й PIN): однаковий PIN двох людей не видно; це не «голий» sha256 від PIN
+    assert.equal(hashes.length, 9, '9 активних людей із PIN (у E-103 тепер PIN, у E-106 — зіпсований)');
+    assert.equal(new Set(hashes).size, 9);
+    assert.notEqual(P.row('staff', 'E-103')['PIN (хеш)'], P.row('staff', 'E-101')['PIN (хеш)'], 'той самий PIN 0427 — різні хеші');
+    for (const pin of REF_PINS) {
+      assert.ok(!hashes.includes(LinesCore.sha256(pin)), 'sha256(PIN)');
+      assert.ok(!hashes.includes(LinesCore.hmac(pin, pin)), 'hmac без секрету');
+    }
+    // в іншої таблиці (інший секрет) хеш того самого PIN тієї самої людини — інший
+    const Q = refReady();
+    assert.notEqual(Q.row('staff', 'E-101')['PIN (хеш)'], P.row('staff', 'E-101')['PIN (хеш)']);
+    // стовпець «PIN» рядків із довідника порожній; звільненого зі списку немає взагалі (ні email, ні імені)
+    assert.ok(P.rows('staff').every((x) => x.PIN === ''));
+    const all = P.I.sheetNames().map((n) => JSON.stringify(P.I.sheet(n).values())).join('\n');
+    assert.ok(!all.includes('former.demo@example.com') && !all.includes('Колишній'), 'звільненого, якого не було в «Персонал», не скопійовано');
+    // з довідника взято лише дозволені стовпці: заголовків «Телефон», «Дата народження», «Пароль» у таблиці застосунку немає
+    assert.ok(!/Телефон|Дата народження|Пароль/.test(P.sheet('staff').header().join('|')));
+    assert.deepEqual(P.sheet('staff').header(), SCHEMA.staff.cols.map((c) => c.t));
+    // властивості скрипту й кеш: лише відомі ключі; жодного PIN чи значення з довідника (секрет і токен — випадкові рядки)
+    const props = P.I.properties();
+    assert.deepEqual(Object.keys(props).sort(), ['ADMIN_PIN', 'API_TOKEN', 'AUTH_SECRET', 'DAILY_TRIGGER', 'LAST_DAILY']);
+    assert.ok(!REF.sentinel.test(JSON.stringify(props)));
+    for (const pin of pins) assert.ok(!Object.values(props).includes(pin), 'PIN у властивостях скрипту');
+    for (const k of P.I.cache.keys()) {
+      assert.match(k, /^fl_(lg|ls|adm)_([0-9a-f]{32}|all)$/, 'ключ кешу — без ID людини й пристрою');
+      const v = P.I.cache.get(k);
+      if (v !== null) assert.match(v, /^\{"n":\d+,"t":\d+,"last":"[0-9a-f]{0,16}"\}$/, 'у кеші — лічильник і ключований відбиток, не PIN');
+    }
+    // журнал виконання й листи
+    const logText = P.I.logs.map((l) => l.text).join('\n');
+    assertNoSecrets(P, logText, 'журнал виконання', pins);
+    assert.ok(!REF.people.some((x) => logText.includes(x.name) || logText.includes(x.short_name)), 'імен із довідника в журналі виконання немає');
+    assert.ok(P.I.mails.length >= 1);
+    assertNoSecrets(P, JSON.stringify(P.I.mails), 'листи', pins);
+    // довідник сервер тільки читає
+    const emp = P.ref.sheet(REF.sheets.employees).values();
+    assert.equal(emp.length, 14);
+    assert.ok(emp.slice(2).every((row) => REF.sentinel.test(row.join('|'))), 'рядки довідника з «чутливими» значеннями на місці');
+    assert.ok(!Object.keys(P.I.calls).some((k) => /^(setValues?|appendRow|clear\w*|insert\w*|delete\w*):_REF_/.test(k)), 'жодного запису в аркуші довідника');
+    assert.ok(P.I.calls['getValues:_REF_Employees'] >= 5 && P.I.calls['getValues:_REF_Positions'] >= 5);
+  });
+
+  test('відповіді API (планшет, керівник, аварійний PIN) і результати задач: без pin, pin_hash, PIN і «чутливих» значень довідника', () => {
+    const { P, out } = lived();
+    const pins = [...REF_PINS, '33x44'];
+    const op = out.op.token, mgr = out.mgr.token;
+    const res = { ...out };
+    for (const [who, call] of [['планшет', (a, p) => P.call(a, p)], ['оператор', (a, p) => as(P, op, a, p)], ['керівник', (a, p) => as(P, mgr, a, p)], ['аварійний PIN', (a, p) => P.admin(a, p)]]) {
+      res[who + ': bootstrap'] = P.ok(call('bootstrap', {}));
+      res[who + ': ping'] = P.ok(call('ping', {}));
+      res[who + ': line'] = P.ok(call('line', { line_id: 'L1', days: 3 }));
+      res[who + ': check_detail'] = P.ok(call('check_detail', { id: 'c1' }));
+      res[who + ': history'] = P.ok(call('history', {}));
+      res[who + ': dashboard'] = P.ok(call('dashboard', {}));
+      res[who + ': plan'] = P.ok(call('plan', {}));
+      res[who + ': login'] = P.ok(call('login', { staff_id: 'E-109', pin: '7788' }));
+      res[who + ': login без PIN'] = P.ok(call('login', { staff_id: 'E-108' }));
+      res[who + ': login BAD_PIN'] = call('login', { staff_id: 'E-107', pin: '7788' });
+      res[who + ': login NO_ACCESS'] = call('login', { staff_id: 'E-110', pin: '9900' });
+      res[who + ': batch'] = P.ok(call('batch', { ops: [{ op_id: 1, action: 'bootstrap' }, { op_id: 2, action: 'save', table: 'staff', row: { id: 'E-102', line_ids: 'L1' } },
+        { op_id: 3, action: 'login', staff_id: 'E-101', pin: '0427' }, { op_id: 4, action: 'staff_sync' }] }));
+      if (who === 'керівник' || who === 'аварійний PIN') {
+        res[who + ': admin_check'] = P.ok(call('admin_check', {}));
+        res[who + ': staff_sync'] = P.ok(call('staff_sync', {}));
+        res[who + ': save staff'] = P.ok(call('save', { table: 'staff', row: { id: 'E-104', line_ids: 'L1', pin: '0000', pin_hash: 'x' } }));
+        res[who + ': settings_save'] = P.ok(call('settings_save', { values: { warn_days: 6 } }));
+        res[who + ': digest_preview'] = P.ok(call('digest_preview', {}));
+        res[who + ': notices'] = P.ok(call('notices', {}));
+        res[who + ': recompute'] = P.ok(call('recompute', {}));
+        res[who + ': remove staff'] = call('remove', { table: 'staff', id: 'E-104' });
+      } else {
+        assert.equal(call('staff_sync', {}).error, 'ADMIN_REQUIRED', who);
+      }
+    }
+    assert.ok(Object.keys(res).length > 60);
+    for (const [what, r] of Object.entries(res)) {
+      const d = assertClean(P, r, what, pins);
+      assert.ok(d.vals.length > 0, what);
+    }
+    // те, що планшету про людей видно: ім'я, посада, підрозділ, роль, ознаки — і все
+    const pub = res['планшет: bootstrap'].staff[0];
+    assert.deepEqual(Object.keys(pub).sort(), ['active', 'can_admin', 'can_use', 'department', 'has_pin', 'id', 'line_ids', 'name', 'position', 'role', 'short_name', 'sort']);
+    assert.equal('email' in pub || 'roles' in pub || 'source' in pub, false);
+    assert.equal(res['керівник: bootstrap'].staff.find((s) => s.id === 'E-105').email, 'master.demo@example.com', 'керівник бачить email (дозволений стовпець)');
+    assert.equal(res['планшет: bootstrap'].admin, false);
+    assert.equal(res['оператор: bootstrap'].admin, false);
+    assert.equal(res['керівник: bootstrap'].admin, true);
+    for (const who of ['планшет', 'оператор']) {
+      const s = res[who + ': bootstrap'].settings;
+      for (const k of ['staff_source', 'staff_ref_employees', 'staff_ref_positions', 'roles_use', 'roles_admin', 'roles_notify', 'staff_sync_note', 'manager_emails']) assert.equal(k in s, false, who + ': ' + k);
+      assert.equal(s.staff_ref, true);
+    }
+    // помилка синхронізації: лише код і текст
+    assert.deepEqual(Object.keys(out.syncFail).sort(), ['error', 'message', 'ok']);
+    // підсумок синхронізації: числа, зауваження без значення PIN
+    assert.deepEqual(Object.keys(out.sync).sort(), ['active', 'added', 'can_admin', 'can_use', 'deactivated', 'issues', 'issues_total', 'note', 'ok', 'synced_at', 'total', 'updated', 'with_pin']);
+    assert.deepEqual(out.sync.issues.map((x) => Object.keys(x).sort()), [['emp_id', 'name', 'problem', 'text']]);
+    assert.ok(!JSON.stringify(out.sync).includes('33x44'));
+    // службові адреси сервера розробника теж не віддають секрет підпису у відповідях /exec (див. тест dev-server)
+  });
+
+  test('ручний режим: PIN з аркуша «Персонал» теж не потрапляє ні у відповіді, ні в журнал', () => {
+    const P = ready();
+    configure(P);
+    P.save('staff', { id: 'S1', pin: '0427' });
+    P.save('staff', { id: 'S2', name: 'Ірина Майстер', role: 'manager', pin: '13572468', email: 'master@example.com' });
+    const pins = ['0427', '13572468'];
+    const mgr = P.ok(login(P, 'S2', '13572468'));
+    const res = [P.ok(P.call('bootstrap')), P.ok(P.admin('bootstrap')), P.ok(as(P, mgr.token, 'bootstrap')), mgr, P.ok(login(P, 'S1', '0427')), login(P, 'S1', '13572468'),
+      P.ok(P.admin('save', { table: 'staff', row: { id: 'S1', pin: '0427', name: 'Олена Коваленко' } })), P.ok(P.admin('history', {})), P.ok(P.admin('dashboard', {})),
+      J(P.G.hourlyJob()), J(P.G.setup())];
+    res.forEach((r, i) => {
+      const d = deep(r);
+      for (const k of ['pin', 'pin_hash', '_ref', 'secret']) assert.ok(!d.keys.has(k), 'відповідь ' + i + ': ключ ' + k);
+      for (const v of d.vals) for (const pin of pins) assert.ok(v.trim() !== pin && !(isProse(v) && pinInText(v, pin)), 'відповідь ' + i + ': PIN');
+    });
+    const logText = P.I.logs.map((l) => l.text).join('\n');
+    for (const pin of pins) assert.ok(!pinInText(logText, pin), 'PIN у журналі');
+    assert.equal(P.row('staff', 'S1').PIN, '0427', 'у ручному режимі PIN лежить на аркуші «Персонал» — як і раніше');
+    assert.equal(P.row('staff', 'S1')['PIN (хеш)'], '');
+  });
+});
+
+/* ================================================================== v1.2: оновлення з версії 1.1 */
+
+/* заголовки аркушів версії 1.1, що змінилися у 1.2 (решта аркушів — ті самі), і параметри «Налаштувань» 1.1 */
+const V11_HEAD = {
+  staff: ['ID', 'ПІБ', 'Посада', 'Лінії', 'Email', 'PIN', 'Порядок', 'Активний'],
+  events: ['ID', 'Час', 'ID лінії', 'Стан', 'Причина', 'Продукт / формат', 'Оператор', 'ID працівника', 'Примітка', 'Повʼязаний запис', 'Попередній стан',
+    'Мотогодини лінії', 'Запусків', 'Позначка', 'Пристрій', 'Записано', 'Анульовано', 'Причина анулювання'],
+  checks: ['ID', 'Завершено', 'Розпочато', 'ID лінії', 'Коли', 'Оператор', 'ID працівника', 'Продукт / формат', 'Результат', 'Пунктів', 'Зауважень', 'Поза нормою',
+    'Не заповнено', 'Н/З', 'Коментар', 'Пристрій', 'Записано', 'Анульовано', 'Причина анулювання'],
+  works: ['ID', 'Завершено', 'Розпочато', 'ID лінії', 'ID агрегату', 'Вид', 'ID регламенту', 'Що зроблено', 'Опис', 'Причина / несправність', 'Замінені деталі',
+    'Параметри налаштування', 'Продукт / формат', 'Виконавець', 'ID працівника', 'Тривалість, хв', 'Простій, хв', 'Мотогодини лінії', 'Лічильник', 'Статус', 'Пристрій',
+    'Записано', 'Анульовано', 'Причина анулювання'],
+  readings: ['ID', 'Час', 'ID лічильника', 'ID лінії', 'ID агрегату', 'Значення', 'Тип обліку', 'Оператор', 'ID події', 'Примітка', 'Лічильник скинуто / замінено',
+    'Пристрій', 'Записано', 'Анульовано', 'Причина анулювання']
+};
+const V11_SETTINGS = ['company', 'tz', 'manager_emails', 'digest_hour', 'digest_mode', 'instant_due', 'instant_checklist', 'instant_repair', 'warn_days', 'warn_pct',
+  'checklist_valid_hours', 'require_start_checklist', 'require_end_checklist', 'avg_window_days', 'plan_horizon_days', 'long_run_hours', 'refresh_sec', 'stop_reasons',
+  'products', 'app_url', 'sheet_url'];
+/* нові у 1.2 стовпці — у тому порядку, в якому setup дописує їх праворуч */
+const V12_ADDED = {
+  staff: ['ПІБ коротко', 'Підрозділ', 'ID посади', 'Роль в обліку', 'Ролі доступу', 'PIN (хеш)', 'Джерело', 'Оновлено з довідника'],
+  events: ['Підтвердження особи', 'Хто анулював'],
+  checks: ['Підтвердження особи', 'Хто анулював'],
+  works: ['ID виконавця', 'Підтвердження особи', 'Хто анулював'],
+  readings: ['ID працівника', 'Підтвердження особи', 'Хто анулював']
+};
+
+/* Таблиця, якою її лишила версія 1.1. Дані створює сервер (звичайні запити), після чого аркуші, що змінилися у 1.2,
+   перебудовуються у вигляд 1.1: лише стовпці 1.1 у порядку 1.1, роль людини — під заголовком «Посада» з випадним
+   списком ролей, PIN — «Звичайний текст», сітка — під ширину схеми 1.1; з «Налаштувань» прибрано параметри 1.2,
+   із властивостей скрипту — AUTH_SECRET */
+function v11Project() {
+  const P = ready();
+  configure(P);
+  P.ok(P.admin('settings_save', { values: { company: 'ТОВ «Стара версія»', manager_emails: 'boss@example.com', warn_days: 5 } }));
+  P.save('staff', { id: 'S1', pin: '0427' });
+  P.save('staff', { id: 'S2', name: 'Ірина Майстер', role: 'manager', email: 'master@example.com', pin: '13579' });
+  P.save('staff', { id: 'S3', name: 'Віктор Мельник', role: 'mechanic', line_ids: 'L1' });
+  P.save('staff', { id: 'S4', name: 'Петро Колишній', role: 'setter', active: false });
+  P.save('staff', { id: 'S5', name: 'Степан Бригадир', role: 'operator', line_ids: 'L1', pin: '2468' });
+  P.ok(P.call('checklist', { id: 'c1', ts: P.iso(), started: P.iso(-10 * MIN), line_id: 'L1', occasion: 'start', operator: 'Олена Коваленко', staff_id: 'S1',
+    product: 'Кетчуп 300 г', answers: START_OK, then_event: { id: 'e1', state: 'run' } }));
+  P.advance(2 * HOUR);
+  P.ok(P.call('event', { id: 'e2', ts: P.iso(), line_id: 'L1', state: 'stop', reason: 'Очікування', operator: 'Олена Коваленко', staff_id: 'S1' }));
+  P.advance(20 * MIN);
+  P.ok(P.call('event', { id: 'e3', ts: P.iso(), line_id: 'L1', state: 'run', operator: 'Олена Коваленко', staff_id: 'S1' }));
+  P.advance(HOUR);
+  P.ok(P.call('work', { id: 'w1', ts: P.iso(), line_id: 'L1', rule_id: 'R1', work_type: 'to', title: 'ТО-1 виконано', performer: 'Віктор Мельник', staff_id: 'S3', duration_min: 30 }));
+  P.ok(P.call('reading', { id: 'r1', ts: P.iso(), meter_id: 'M1', value: 700, operator: 'Олена Коваленко' }));
+  P.ok(P.admin('void', { table: 'events', id: 'e2', note: 'Помилковий запис' }));
+  // --- назад у вигляд 1.1 ---
+  const ss = P.G.SpreadsheetApp.getActiveSpreadsheet();
+  const rebuild = (table, rename = {}) => {
+    const name = SCHEMA[table].sheet, old = P.sheet(table), head = old.header().map((t) => rename[t] || t), values = old.values();
+    const cols = V11_HEAD[table].map((t) => { const i = head.indexOf(t); assert.ok(i >= 0, table + ': ' + t); return i; });
+    const at = P.I.sheetNames().indexOf(name);
+    ss.deleteSheet(ss.getSheetByName(name));
+    const sh = ss.insertSheet(name, at);
+    sh.deleteColumns(cols.length + 1, sh.getMaxColumns() - cols.length);
+    const I = P.I.sheet(name);
+    values.forEach((row, r) => cols.forEach((i, c) => { const v = r === 0 ? head[i] : row[i]; if (v !== '' && v !== undefined) I.raw(r + 1, c + 1, v); }));
+    sh.setFrozenRows(1);
+    return sh;
+  };
+  // «Персонал» 1.1: стовпця «Посада» (текст) не було — роль стояла під заголовком «Посада»
+  const staffOld = P.sheet('staff'), posCol = staffOld.col('Посада');
+  for (let r = 2; r <= staffOld.lastRow; r++) staffOld.raw(r, posCol, '');
+  staffOld.raw(1, posCol, 'Посада (текст 1.2)');
+  const st = rebuild('staff', { 'Роль в обліку': 'Посада' });
+  st.getRange(2, 3, st.getMaxRows() - 1, 1).setDataValidation(P.G.SpreadsheetApp.newDataValidation().requireValueInList(Object.values(LABELS.role), true).setAllowInvalid(true).build());
+  st.getRange(2, 6, st.getMaxRows() - 1, 1).setNumberFormat('@');
+  P.sheet('staff').type(6, 3, 'Бригадир');                       // у 1.1 у клітинку «Посада» можна було вписати й свій текст
+  for (const t of ['events', 'checks', 'works', 'readings']) rebuild(t);
+  const S = P.sheet('settings');
+  for (let r = S.lastRow; r >= 2; r--) if (!V11_SETTINGS.includes(S.cell(r, 1))) S.deleteRows(r);
+  P.G.PropertiesService.getScriptProperties().deleteProperty('AUTH_SECRET');
+  P.I.logs.length = 0;
+  P.I.resetCalls();
+  return P;
+}
+
+describe('оновлення з версії 1.1: таблиця старого вигляду', () => {
+  test('вихідний стан — саме вигляд 1.1 (заголовки, параметри, роль під «Посада», без AUTH_SECRET)', () => {
+    const P = v11Project();
+    for (const t of Object.keys(V11_HEAD)) {
+      assert.deepEqual(P.sheet(t).header(), V11_HEAD[t], t);
+      assert.equal(P.sheet(t).maxColumns, V11_HEAD[t].length, t);
+    }
+    for (const t of TABLES.filter((x) => !V11_HEAD[x])) assert.deepEqual(P.sheet(t).header(), SCHEMA[t].cols.map((c) => c.t), t + ': у 1.2 не змінювався');
+    assert.deepEqual(P.rows('settings').map((x) => x['Параметр']), V11_SETTINGS);
+    assert.deepEqual(P.rows('staff').map((x) => [x.ID, x['Посада'], x.PIN, x['Активний']]),
+      [['S1', 'Оператор', '0427', true], ['S2', 'Керівник', '13579', true], ['S3', 'Механік', '', true], ['S4', 'Наладчик', '', false], ['S5', 'Бригадир', '2468', true]]);
+    assert.equal(P.sheet('staff').validationAt(2, 3).type, 'VALUE_IN_LIST');
+    assert.deepEqual([P.rows('events').length, P.rows('checks').length, P.rows('works').length, P.rows('readings').length], [3, 1, 1, 1]);
+    assert.deepEqual(Object.keys(P.I.properties()).sort(), ['ADMIN_PIN', 'API_TOKEN', 'DAILY_TRIGGER']);
+  });
+
+  test('нові Core.gs і Server.gs уже вставлено, setup ще не запускали: планшети працюють, PIN діють, роль береться з «Посада»', () => {
+    const P = v11Project();
+    const b = P.ok(P.call('bootstrap'));
+    assert.equal(b.version, '1.2.0');
+    assert.equal(b.settings.staff_ref, false);
+    assert.equal(b.settings.company, 'ТОВ «Стара версія»');
+    assert.deepEqual(b.staff.map((s) => [s.id, s.role, s.has_pin, s.can_use, s.can_admin]),
+      [['S1', 'operator', true, true, false], ['S2', 'manager', true, true, true], ['S3', 'mechanic', false, true, false], ['S5', 'operator', true, true, false]]);
+    assert.equal(b.status.L1.state, 'run');
+    assert.match(P.I.properties().AUTH_SECRET, /^[0-9a-f]{64}$/, 'секрет підпису створено за першої потреби');
+    assert.equal(P.ok(login(P, 'S1', '0427')).level, 'pin', 'PIN із нулем на початку зберігся');
+    assert.equal(login(P, 'S1', '427').error, 'BAD_PIN');
+    assert.equal(P.ok(login(P, 'S3')).level, 'none');
+    assert.equal(P.ok(P.admin('admin_check')).ok, true, 'PIN керівника (тепер аварійний) діє');
+    const mgr = P.ok(login(P, 'S2', '13579'));
+    assert.equal(mgr.admin, true);
+    assert.equal(P.ok(as(P, mgr.token, 'admin_check')).ok, true, 'керівник зі старого списку може увійти особисто');
+    // запис у журнал старого вигляду: потрібні стовпці дописуються праворуч, старі рядки цілі
+    const before = P.rows('events');
+    P.advance(HOUR);
+    P.ok(as(P, P.ok(login(P, 'S1', '0427')).token, 'event', { id: 'e4', ts: P.iso(), line_id: 'L1', state: 'stop', reason: 'Перерва', operator: 'Олена Коваленко', staff_id: 'S1' }, 'Планшет лінії 1'));
+    assert.deepEqual(P.sheet('events').header(), [...V11_HEAD.events, ...V12_ADDED.events]);
+    assert.equal(P.row('events', 'e4')['Підтвердження особи'], 'PIN');
+    const pick = (row) => V11_HEAD.events.map((t) => (isDateV(row[t]) ? row[t].toISOString() : row[t]));
+    assert.deepEqual(P.rows('events').slice(0, 3).map(pick), before.map(pick));
+    assert.equal(P.ok(P.call('line', { line_id: 'L1', days: 2 })).events.length, 3, 'e1, e3, e4 (e2 анульовано)');
+  });
+
+  test('setup(): нові стовпці й параметри додано, люди, PIN і журнали збережено, роль скопійовано в «Роль в обліку»; повторний запуск нічого не змінює', () => {
+    const P = v11Project();
+    const token = P.token, pin = P.pin;
+    const old = {};
+    for (const t of Object.keys(V11_HEAD)) old[t] = P.rows(t);
+    const oldSettings = P.rows('settings');
+    const r = J(P.G.setup());
+    assert.equal(r.ok, true);
+    assert.deepEqual(r.created, [], 'усі аркуші вже були');
+    const added = LinesCore.SETTINGS_META.filter((m) => !m.service && !V11_SETTINGS.includes(m.key)).map((m) => m.key);
+    assert.deepEqual(added, ['staff_source', 'staff_ref_employees', 'staff_ref_positions', 'roles_use', 'roles_admin', 'roles_notify', 'pin_policy', 'operator_session_hours']);
+    assert.equal(r.settings_added, added.length);
+    assert.equal(r.roles_copied, 4);
+    assert.equal(r.staff_sync, null);
+    assert.deepEqual(r.generated, [], 'токен і PIN керівника — ті самі');
+    assert.equal(P.token, token);
+    assert.equal(P.pin, pin);
+    assert.match(P.I.properties().AUTH_SECRET, /^[0-9a-f]{64}$/);
+    assert.match(r.message, /Аркуш «Персонал»: роль перенесено зі стовпця «Посада» у «Роль в обліку» — рядків: 4\./);
+    assert.match(r.message, /Налаштувань додано: 8\./);
+    assert.match(r.message, /Підключити довідник персоналу/);
+    // заголовки: старі стовпці на своїх місцях, нові — праворуч; сітка — під нову ширину
+    for (const t of Object.keys(V11_HEAD)) {
+      assert.deepEqual(P.sheet(t).header(), [...V11_HEAD[t], ...V12_ADDED[t]], t);
+      assert.equal(P.sheet(t).maxColumns, V11_HEAD[t].length + V12_ADDED[t].length, t);
+      assert.deepEqual([...P.sheet(t).header()].sort(), SCHEMA[t].cols.map((c) => c.t).sort(), t + ': усі стовпці схеми 1.2');
+    }
+    // жоден старий рядок не змінився (старі стовпці), нові стовпці старих рядків журналів — порожні
+    const iso = (v) => (isDateV(v) ? v.toISOString() : v);
+    for (const t of Object.keys(V11_HEAD)) {
+      const now = P.rows(t);
+      assert.equal(now.length, old[t].length, t);
+      now.forEach((row, i) => {
+        assert.deepEqual(V11_HEAD[t].map((k) => iso(row[k])), V11_HEAD[t].map((k) => iso(old[t][i][k])), t + ' рядок ' + (i + 2));
+        if (t !== 'staff') assert.deepEqual(V12_ADDED[t].map((k) => row[k]), V12_ADDED[t].map(() => ''), t + ' рядок ' + (i + 2) + ': нові стовпці');
+      });
+    }
+    // «Персонал»: PIN збережено текстом, роль — тепер у «Роль в обліку», «Посада» — як була
+    assert.deepEqual(P.rows('staff').map((x) => [x.ID, x['ПІБ'], x['Посада'], x['Роль в обліку'], x.PIN, x['PIN (хеш)'], x['Джерело'], x['Лінії'], x['Активний']]), [
+      ['S1', 'Олена Коваленко', 'Оператор', 'Оператор', '0427', '', '', 'L1', true],
+      ['S2', 'Ірина Майстер', 'Керівник', 'Керівник', '13579', '', '', '', true],
+      ['S3', 'Віктор Мельник', 'Механік', 'Механік', '', '', '', 'L1', true],
+      ['S4', 'Петро Колишній', 'Наладчик', 'Наладчик', '', '', '', '', false],
+      ['S5', 'Степан Бригадир', 'Бригадир', '', '2468', '', '', 'L1', true]]);
+    const ST = P.sheet('staff');
+    assert.equal(ST.validationAt(2, ST.col('Посада')), null, 'старий список ролей зі стовпця «Посада» знято — тепер це довільний текст');
+    assert.deepEqual(ST.validationAt(2, ST.col('Роль в обліку')).values, Object.values(LABELS.role));
+    assert.equal(ST.formatAt(2, ST.col('PIN')), '@');
+    assert.equal(ST.formatAt(2, ST.col('PIN (хеш)')), '@');
+    assert.match(ST.noteAt(1, ST.col('PIN (хеш)')), /ключований хеш PIN/);
+    assert.equal(ST.styleAt(1, ST.col('Джерело'), 'background'), '#d9d9d9');
+    assert.deepEqual(ST.validationAt(2, ST.col('Джерело')).values, Object.values(LABELS.staff_source));
+    assert.deepEqual(P.sheet('events').validationAt(2, P.sheet('events').col('Підтвердження особи')).values, Object.values(LABELS.auth));
+    // «Налаштування»: старі значення на місці, нові параметри — з типовими значеннями й описом
+    const S = P.rows('settings');
+    assert.deepEqual(S.slice(0, V11_SETTINGS.length), oldSettings);
+    assert.deepEqual(S.slice(V11_SETTINGS.length).map((x) => x['Параметр']), added);
+    assert.ok(S.every((x) => x['Опис']));
+    assert.equal(setting(P, 'company'), 'ТОВ «Стара версія»');
+    assert.equal(setting(P, 'staff_source'), '');
+    assert.equal(setting(P, 'roles_admin'), 'line.admin mech.admin admin');
+    assert.equal(setting(P, 'pin_policy'), 'if_set');
+    // повторний setup — без змін
+    const snap = () => JSON.stringify(P.I.sheetNames().map((n) => P.I.sheet(n).values()));
+    const cells = snap();
+    const r2 = J(P.G.setup());
+    assert.deepEqual([r2.created.length, r2.settings_added, r2.roles_copied, r2.generated.length], [0, 0, 0, 0]);
+    assert.doesNotMatch(r2.message, /роль перенесено/);
+    assert.equal(snap(), cells);
+    for (const t of Object.keys(V11_HEAD)) assert.deepEqual(P.sheet(t).header(), [...V11_HEAD[t], ...V12_ADDED[t]], t);
+  });
+
+  test('після оновлення: ролі й PIN діють, керівник входить особисто, нові записи мають підтвердження особи; довідник підключається до аркуша старого вигляду', () => {
+    const P = v11Project();
+    P.G.setup();
+    const b = P.ok(P.admin('bootstrap'));
+    assert.deepEqual(b.staff.map((s) => [s.id, s.role, s.position, s.source, s.has_pin, s.can_admin, s.active]), [
+      ['S1', 'operator', 'Оператор', 'manual', true, false, true], ['S2', 'manager', 'Керівник', 'manual', true, true, true],
+      ['S3', 'mechanic', 'Механік', 'manual', false, false, true], ['S4', 'setter', 'Наладчик', 'manual', false, false, false],
+      ['S5', 'operator', 'Бригадир', 'manual', true, false, true]]);
+    assert.deepEqual(b.config_issues.filter((x) => x.table === 'staff'), [], 'до персоналу зауважень немає');
+    assert.equal(b.status.L1.state, 'run');
+    assert.equal(b.due.find((d) => d.rule_id === 'R1').status, 'ok', 'ТО-1 зі старого журналу враховано');
+    assert.equal(P.ok(login(P, 'S1', '0427')).level, 'pin');
+    assert.equal(P.ok(login(P, 'S5', '2468')).level, 'pin');
+    const mgr = P.ok(login(P, 'S2', '13579'));
+    assert.equal(mgr.admin, true);
+    // керівник (особистий вхід): «Посада» тепер довільний текст, роль — окремо
+    P.ok(as(P, mgr.token, 'save', { table: 'staff', row: { id: 'S5', role: 'setter', position: 'Бригадир зміни' } }));
+    assert.deepEqual([P.row('staff', 'S5')['Посада'], P.row('staff', 'S5')['Роль в обліку'], P.row('staff', 'S5').PIN], ['Бригадир зміни', 'Наладчик', '2468']);
+    P.ok(as(P, mgr.token, 'save', { table: 'staff', row: { id: 'S6', name: 'Нова Людина', role: 'operator', position: 'Оператор лінії', line_ids: 'L1', pin: '0042' } }));
+    assert.deepEqual([P.row('staff', 'S6')['Посада'], P.row('staff', 'S6')['Роль в обліку'], P.row('staff', 'S6').PIN, P.row('staff', 'S6')['Джерело']], ['Оператор лінії', 'Оператор', '0042', 'Вручну']);
+    assert.equal(P.ok(login(P, 'S6', '0042')).level, 'pin');
+    // нові записи: підтвердження особи, виконавець, хто анулював — у дописаних стовпцях
+    P.advance(HOUR);
+    const op = P.ok(login(P, 'S1', '0427')).token;
+    P.ok(as(P, op, 'event', { id: 'e4', ts: P.iso(), line_id: 'L1', state: 'stop', reason: 'Перерва', operator: 'Олена Коваленко', staff_id: 'S1' }, 'Планшет лінії 1'));
+    P.ok(as(P, op, 'reading', { id: 'r2', ts: P.iso(), meter_id: 'M1', value: 900, operator: 'Олена Коваленко', staff_id: 'S1' }, 'Планшет лінії 1'));
+    P.ok(as(P, mgr.token, 'work', { id: 'w2', ts: P.iso(), line_id: 'L1', work_type: 'repair', title: 'Заміна датчика', performer: 'Віктор Мельник', performer_id: 'S3', staff_id: 'S2', duration_min: 20 }));
+    P.ok(as(P, mgr.token, 'void', { table: 'events', id: 'e4', note: 'Помилка' }));
+    assert.deepEqual([P.row('events', 'e4')['Підтвердження особи'], P.row('events', 'e4')['Анульовано'], P.row('events', 'e4')['Хто анулював']], ['PIN', true, 'Ірина Майстер']);
+    assert.deepEqual([P.row('readings', 'r2')['ID працівника'], P.row('readings', 'r2')['Підтвердження особи']], ['S1', 'PIN']);
+    assert.deepEqual([P.row('works', 'w2')['ID виконавця'], P.row('works', 'w2')['ID працівника'], P.row('works', 'w2')['Підтвердження особи']], ['S3', 'S2', 'PIN']);
+    assert.equal(P.row('events', 'e2')['Хто анулював'], '', 'старе анулювання — без імені');
+    const h = P.ok(P.admin('history', {}));
+    assert.ok(h.events.some((e) => e.id === 'e1') && h.events.some((e) => e.id === 'e4'), 'старі й нові записи — в одному журналі');
+    assert.equal(J(P.G.hourlyJob()).ok, true);
+    assert.equal(J(P.G.dailyJob()).ok, true);
+    // довідник підключається й до аркуша «Персонал» зі стовпцями в порядку 1.1: хеш PIN — у «PIN (хеш)», не в «PIN»
+    P.ref = addRef(P);
+    const sync = P.ok(as(P, mgr.token, 'settings_save', { values: { staff_source: REF.url } })).staff_sync;
+    assert.deepEqual([sync.active, sync.added, sync.with_pin], [11, 11, 9]);
+    assert.deepEqual(P.sheet('staff').header(), [...V11_HEAD.staff, ...V12_ADDED.staff]);
+    const e101 = P.row('staff', 'E-101');
+    assert.deepEqual([e101['ПІБ'], e101['Посада'], e101['Роль в обліку'], e101.PIN, e101['Джерело'], e101['ID посади']], [refPerson('E-101').name, 'Оператор лінії', 'Оператор', '', 'Довідник', 'POS-010']);
+    assert.match(e101['PIN (хеш)'], /^[0-9a-f]{64}$/);
+    assert.equal(P.row('staff', 'S1').PIN, '0427', 'ручні рядки не чіпаються');
+    assert.equal(P.ok(login(P, 'E-101', '0427')).level, 'pin');
+    assert.equal(login(P, 'S1', '0427').error, 'NOT_FOUND', 'у режимі довідника ручні люди не діють');
+    // приватність — і на аркуші старого вигляду (ручні PIN 0427 / 2468 збігаються з PIN довідника — перевіряємо решту)
+    const text = P.I.sheetNames().map((n) => JSON.stringify(P.I.sheet(n).values())).join('\n');
+    assert.ok(!REF.sentinel.test(text));
+    for (const pin of ['13572468', '1122', '3344', '5566', '7788', '9900', '1212', '4545']) assert.ok(!pinInText(text, pin), 'PIN ' + pin);
+  });
+});
+
+/* ================================================================== v1.2: dev-server з вигаданим довідником */
+
+describe('dev-server: вигаданий довідник персоналу (--ref / startDevServer({ref: true}))', () => {
+  const exec = (srv, body) => fetch(srv.endpoint, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ token: srv.token, device: 'Тест', ...body }) }).then((r) => r.json());
+  const control = (srv, cmd) => fetch(srv.url + '__control', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cmd) })
+    .then(async (r) => ({ status: r.status, ...(await r.json()) }));
+  const get = (srv, path) => fetch(srv.url + path).then(async (r) => ({ status: r.status, text: await r.clone().text(), ...(await r.json()) }));
+
+  test('REF_DEMO: довідник вигаданий, самоузгоджений і незмінний (12 людей, 6 посад, «чутливі» стовпці з позначками)', () => {
+    assert.equal(REF.people.length, 12);
+    assert.equal(REF.positions.length, 6);
+    assert.ok(Object.isFrozen(REF) && Object.isFrozen(REF.people) && Object.isFrozen(REF.people[0]) && Object.isFrozen(REF.people[0].roles) && Object.isFrozen(REF.positions[0]));
+    assert.equal(REF.url, 'https://docs.google.com/spreadsheets/d/' + REF.id + '/edit');
+    assert.equal(LinesCore.util.sheetId(REF.url), REF.id);
+    assert.match(REF.id, /FAKE/);
+    assert.deepEqual(REF.sheets, { employees: '_REF_Employees', positions: '_REF_Positions' });
+    const use = LinesCore.DEFAULT_SETTINGS.roles_use.split(' '), adm = LinesCore.DEFAULT_SETTINGS.roles_admin.split(' ');
+    for (const x of REF.people) {
+      const pos = REF.positions.find((q) => q.pos_id === x.pos_id);
+      assert.ok(pos, x.id);
+      assert.deepEqual([x.position, x.department], [pos.name, pos.department], x.id);
+      const del = x.roles_del.split(' ').filter(Boolean);
+      const roles = [...new Set([...pos.roles.split(' '), ...x.roles_add.split(' ')].filter((r) => r && !del.includes(r)))].sort();
+      assert.deepEqual([...x.roles], roles, x.id + ': діючі ролі = ролі посади + додаткові − відібрані');
+      assert.equal(x.active, x.status === 'Активний', x.id);
+      assert.equal(x.has_pin, x.active && !!x.pin, x.id);
+      assert.equal(x.can_use, x.active && roles.some((r) => use.includes(r)), x.id + ': can_use');
+      assert.equal(x.can_admin, x.active && roles.some((r) => adm.includes(r)), x.id + ': can_admin');
+      assert.match(x.pin, /^(\d{4,8})?$/, x.id);
+      assert.ok(!x.email || /@example\.com$/.test(x.email), x.id + ': пошта — лише example.com');
+      for (const k of ['phone', 'birth', 'password']) assert.match(x[k], REF.sentinel, x.id + ': ' + k);
+      assert.match(x.id, /^E-1\d\d$/);
+    }
+    const act = REF.people.filter((x) => x.active);
+    assert.deepEqual([act.length, act.filter((x) => x.has_pin).length, act.filter((x) => x.can_use).length, act.filter((x) => x.can_admin).length], [11, 9, 10, 2]);
+    assert.ok(act.some((x) => !x.pin), 'є людина без PIN');
+    assert.ok(REF.people.some((x) => !x.active && x.pin), 'є звільнений із PIN');
+    assert.equal(new Set(REF_PINS).size, REF_PINS.length, 'PIN різні — тести відрізняють людей за PIN');
+    assert.ok(REF_PINS.some((p) => p[0] === '0') && REF_PINS.some((p) => p.length === 8));
+    // аркуші: над заголовками працівників — рядок-назва; PIN однієї людини — число (як буває в таблицях)
+    const v = refDemoSheets();
+    assert.deepEqual(Object.keys(v), ['_REF_Employees', '_REF_Positions']);
+    assert.equal(v._REF_Employees.length, 2 + 12);
+    assert.equal(v._REF_Employees[0].length, 1);
+    assert.deepEqual(v._REF_Employees[1], ['emp_id', 'ПІБ повне', 'ПІБ короткий', 'pos_id', 'Статус', 'Email', 'Телефон', 'Дата народження', 'PIN', 'Пароль', 'Ролі додатково', 'Ролі відібрані']);
+    assert.deepEqual(v._REF_Positions[0], ['pos_id', 'Назва посади', 'Підрозділ', 'Ролі типові']);
+    assert.equal(v._REF_Positions.length, 1 + 6);
+    assert.strictEqual(v._REF_Employees[2 + 1][8], 2468);
+    assert.strictEqual(v._REF_Employees[2][8], '0427');
+    assert.notEqual(refDemoSheets()._REF_Employees, v._REF_Employees, 'щоразу нові масиви');
+    // власні списки людей / посад
+    const own = refDemoSheets([{ id: 'X-1', name: 'Тест Тестович', pos_id: 'P-1', active: false }], [{ pos_id: 'P-1', name: 'Посада', roles: 'line.use' }]);
+    assert.deepEqual(own._REF_Employees[2], ['X-1', 'Тест Тестович', '', 'P-1', 'Звільнений', '', '', '', '', '', '', '']);
+    assert.deepEqual(own._REF_Positions[1], ['P-1', 'Посада', '', 'line.use']);
+  });
+
+  test('{ref: true}: довідник підключено й синхронізовано; вхід із PIN через /exec; правки довідника й синхронізація через /__control; /__sheets?book=ref', async () => {
+    const srv = await startDevServer({ port: 0, quiet: true, ref: true, seed: true, token: 'tok-ref-test', adminPin: '987654' });
+    try {
+      assert.deepEqual(srv.staffSync, { ok: true, total: 12, active: 11, added: 11, updated: 0, deactivated: 0, with_pin: 9, can_use: 10, can_admin: 2, issues: 0 });
+      assert.deepEqual(Object.keys(srv.ref).sort(), ['edit', 'id', 'sheets', 'state', 'sync', 'url']);
+      assert.deepEqual([srv.ref.id, srv.ref.url], [REF.id, REF.url]);
+      assert.deepEqual(srv.ref.state(), { people: 12, positions: 6, access: true });
+      // /exec
+      assert.equal((await exec(srv, { action: 'ping' })).server, '1.2.0');
+      const b = await exec(srv, { action: 'bootstrap' });
+      assert.equal(b.ok, true);
+      assert.equal(b.settings.staff_ref, true);
+      assert.equal(b.staff.length, 10, 'на планшеті — лише ті, хто може працювати на лініях');
+      assert.ok(b.staff.every((s) => /^E-1\d\d$/.test(s.id)), 'демо-людей seed у режимі довідника не видно');
+      assert.equal('staff_source' in b.settings, false);
+      const lg = await exec(srv, { action: 'login', staff_id: 'E-105', pin: '1122' });
+      assert.deepEqual([lg.ok, lg.level, lg.admin, lg.staff.name], [true, 'pin', true, refPerson('E-105').name]);
+      assert.equal((await exec(srv, { action: 'login', staff_id: 'E-105', pin: '0000' })).error, 'BAD_PIN');
+      assert.equal((await exec(srv, { action: 'login', staff_id: 'E-112', pin: '4545' })).error, 'NOT_FOUND');
+      assert.equal((await exec(srv, { action: 'admin_check', op_token: lg.token })).ok, true, 'керівник — особистим токеном');
+      assert.equal((await exec(srv, { action: 'admin_check', admin: '987654' })).ok, true, 'аварійний PIN власника');
+      assert.equal((await exec(srv, { action: 'admin_check' })).error, 'ADMIN_REQUIRED');
+      // клієнт не може підсунути свій довідник
+      const fake = await exec(srv, { action: 'staff_sync', op_token: lg.token, _ref: { employees: [['emp_id', 'ПІБ повне', 'Статус', 'pos_id', 'PIN'], ['HACK-1', 'Зловмисник', 'Активний', 'POS-030', '0000']], positions: [['pos_id', 'Ролі типові'], ['POS-030', 'admin']] } });
+      assert.deepEqual([fake.ok, fake.active, fake.added], [true, 11, 0]);
+      assert.equal((await exec(srv, { action: 'login', staff_id: 'HACK-1', pin: '0000' })).error, 'NOT_FOUND');
+      // правки довідника: POST /__control {"ref": …} (+ "sync": true — одразу оновити персонал)
+      let c = await control(srv, { ref: { set: { 'E-103': { pin: '8642' }, 'E-101': { status: 'Звільнений' } }, add: [{ id: 'E-900', name: 'Додана Тестова Людина', pos_id: 'POS-020', pin: '9090' }] }, sync: true });
+      assert.equal(c.status, 200);
+      assert.deepEqual(c.ref, { people: 13, positions: 6, access: true });
+      assert.equal(c.sync.ok, true);
+      assert.deepEqual(c.sync.staff_sync, { ok: true, total: 13, active: 11, added: 1, updated: 1, deactivated: 1, with_pin: 10, can_use: 10, can_admin: 2, issues: 0 });
+      assert.equal((await exec(srv, { action: 'login', staff_id: 'E-103', pin: '8642' })).level, 'pin');
+      assert.equal((await exec(srv, { action: 'login', staff_id: 'E-900', pin: '9090' })).staff.position, 'Наладчик');
+      assert.equal((await exec(srv, { action: 'login', staff_id: 'E-101', pin: '0427' })).error, 'NOT_FOUND');
+      // без "sync" зміна чекає на синхронізацію: {"run":"hourlyJob"} або «Оновити зараз» у застосунку
+      c = await control(srv, { ref: { positions: { 'POS-060': { roles: 'stock.use line.use' } }, remove: ['E-900'] } });
+      assert.deepEqual(c.ref, { people: 12, positions: 6, access: true });
+      assert.equal('sync' in c, false);
+      assert.equal((await exec(srv, { action: 'login', staff_id: 'E-110', pin: '9900' })).error, 'NO_ACCESS');
+      c = await control(srv, { run: 'hourlyJob' });
+      assert.equal(c.result.staff_sync.ok, true);
+      assert.equal((await exec(srv, { action: 'login', staff_id: 'E-110', pin: '9900' })).level, 'pin', 'комірникам дали роль line.use');
+      assert.equal((await exec(srv, { action: 'login', staff_id: 'E-900', pin: '9090' })).error, 'NOT_FOUND');
+      // зламаний довідник: «немає доступу», видалений аркуш, зіпсовані заголовки → зрозуміла причина, персонал — попередній
+      c = await control(srv, { ref: { access: false }, sync: true });
+      assert.deepEqual([c.ref.access, c.sync.ok], [false, false]);
+      assert.match(c.sync.message, /^Персонал не оновлено\. Не вдалося відкрити довідник персоналу/);
+      const viaApi = await exec(srv, { action: 'staff_sync', admin: '987654' });
+      assert.equal(viaApi.error, 'BAD_REQUEST');
+      assert.match(viaApi.message, /немає доступу/);
+      c = await control(srv, { ref: { access: true, values: { _REF_Employees: [['emp_id', 'ПІБ повне'], ['E-101', 'Хтось']] } }, sync: true });
+      assert.match(c.sync.message, /немає стовпця/);
+      c = await control(srv, { ref: { set: {}, dropSheet: '_REF_Positions' }, sync: true });
+      assert.match(c.sync.message, /немає аркуша «_REF_Positions»/);
+      assert.equal((await exec(srv, { action: 'login', staff_id: 'E-105', pin: '1122' })).level, 'pin');
+      c = await control(srv, { ref: { reset: true }, sync: true });
+      assert.deepEqual(c.ref, { people: 12, positions: 6, access: true });
+      assert.deepEqual([c.sync.ok, c.sync.staff_sync.active, c.sync.staff_sync.with_pin], [true, 11, 9]);
+      assert.equal(srv.ref.sync().ok, true);
+      assert.deepEqual(srv.ref.edit({ set: { 'E-108': { pin: '1357' } } }), { people: 12, positions: 6, access: true });
+      assert.equal(srv.run('syncStaffNow').staff_sync.with_pin, 10);
+      // помилки команд
+      assert.deepEqual([(await control(srv, { ref: { set: { 'E-999': { pin: '1' } } } })).status, (await control(srv, { ref: 'x' })).status, (await control(srv, { ref: { add: {} } })).status], [400, 400, 400]);
+      // GET /__sheets?book=ref — аркуші довідника (заголовки — з рядка заголовків, не з рядка-назви)
+      let s = await get(srv, '__sheets?book=ref');
+      assert.equal(s.status, 200);
+      assert.deepEqual([s.ok, s.book, s.names], [true, 'ref', ['_REF_Employees', '_REF_Positions']]);
+      assert.equal(s.sheets._REF_Employees.rows.length, 12);
+      s = await get(srv, '__sheets?book=ref&name=_REF_Employees&values=1');
+      assert.equal(s.sheet.header[0], 'emp_id');
+      assert.deepEqual([s.sheet.rows.length, s.sheet.values.length], [12, 14]);
+      assert.equal(s.sheet.rows.find((x) => x.emp_id === 'E-108').PIN, '1357');
+      assert.equal(s.sheet.rows.find((x) => x.emp_id === 'E-102').PIN, 2468);
+      assert.deepEqual(srv.ref.sheets('_REF_Positions').rows.map((x) => x.pos_id), REF.positions.map((x) => x.pos_id));
+      assert.equal((await get(srv, '__sheets?book=ref&name=Немає')).status, 404);
+      assert.equal((await get(srv, '__sheets?book=other')).status, 404);
+      const staffRows = (await get(srv, '__sheets?book=main&name=' + encodeURIComponent(SCHEMA.staff.sheet))).sheet.rows;
+      assert.equal(staffRows.filter((x) => /^E-\d+$/.test(x.ID)).length, 12, 'основна таблиця — як і раніше: 11 активних із довідника + вимкнена E-900');
+      assert.ok(staffRows.some((x) => !/^E-\d+$/.test(x.ID) && x['Джерело'] !== 'Довідник'), 'демо-люди seed лишилися на аркуші (у режимі довідника не діють)');
+      // основна таблиця: без PIN і «чутливих» значень довідника; хеші — лише в «PIN (хеш)»
+      const main = await get(srv, '__sheets?values=1');
+      assert.equal(main.status, 200);
+      assert.ok(!REF.sentinel.test(main.text));
+      const hashCol = main.sheets[SCHEMA.staff.sheet].header.indexOf('PIN (хеш)');
+      for (const [name, sh] of Object.entries(main.sheets)) {
+        sh.values.forEach((row, ri) => row.forEach((v, ci) => {
+          if (name === SCHEMA.staff.sheet && ci === hashCol) return;
+          assert.ok(!/^[0-9a-f]{64}$/.test(String(v)), name + ': хеш поза «PIN (хеш)» (R' + (ri + 1) + 'C' + (ci + 1) + ')');
+          if (name !== SCHEMA.staff.sheet || !/^S\d/.test(String(row[0]))) for (const pin of ['13572468', '1122', '3344', '5566', '7788', '9900', '1212', '4545', '8642', '1357']) assert.notEqual(String(v).trim(), pin, name + ': PIN ' + pin);
+        }));
+      }
+      // стан сервера — без токена, PIN, секрету; відповіді /exec — без секрету підпису
+      const state = await get(srv, '__control');
+      const secret = srv.project.inspect.properties().AUTH_SECRET;
+      assert.match(secret, /^[0-9a-f]{64}$/);
+      for (const text of [state.text, JSON.stringify(c), JSON.stringify(await exec(srv, { action: 'bootstrap', admin: '987654' })), JSON.stringify(lg), JSON.stringify(await get(srv, '__requests'))]) {
+        assert.ok(!text.includes(secret), 'секрет підпису');
+        assert.ok(!text.includes('987654') && !text.includes('tok-ref-test'), 'токен / PIN власника');
+      }
+      // reset: нова таблиця й початковий довідник, знову підключений
+      srv.ref.edit({ remove: ['E-102', 'E-103'] });
+      srv.reset({ seed: false });
+      assert.deepEqual(srv.ref.state(), { people: 12, positions: 6, access: true });
+      assert.equal(srv.staffSync.active, 11);
+      assert.notEqual(srv.project.inspect.properties().AUTH_SECRET, secret, 'нова таблиця — новий секрет');
+      assert.equal((await exec(srv, { action: 'admin_check', op_token: lg.token })).error, 'ADMIN_REQUIRED', 'старі токени після reset не діють');
+      assert.equal((await exec(srv, { action: 'login', staff_id: 'E-102', pin: '2468' })).level, 'pin', 'PIN-число з довідника');
+      c = await control(srv, { reset: true, seed: true, sync: true });
+      assert.deepEqual([c.reset, c.sync.ok], [true, true]);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test('без ref: усе як раніше — довідника немає, команди ref / sync і ?book=ref відхиляються', async () => {
+    const srv = await startDevServer({ port: 0, quiet: true, seed: true });
+    try {
+      assert.equal(srv.ref, null);
+      assert.equal(srv.staffSync, null);
+      const b = await exec(srv, { action: 'bootstrap' });
+      assert.equal(b.settings.staff_ref, false);
+      assert.ok(b.staff.length >= 1);
+      let c = await control(srv, { ref: { reset: true } });
+      assert.deepEqual([c.status, c.error], [400, 'BAD_REQUEST']);
+      assert.match(c.message, /--ref/);
+      c = await control(srv, { sync: true });
+      assert.equal(c.status, 400);
+      const s = await get(srv, '__sheets?book=ref');
+      assert.deepEqual([s.status, s.error], [404, 'NOT_FOUND']);
+      assert.equal((await get(srv, '__sheets')).ok, true);
+      assert.equal(srv.run('syncStaffNow').ok, false, 'довідник не підключено');
+      assert.deepEqual(Object.keys(await get(srv, '__control')).filter((k) => /ref|sync/.test(k)), []);
+      // вхід працівника з PIN працює й без довідника (ручний режим)
+      const st = srv.sheets(SCHEMA.staff.sheet).rows;
+      assert.ok(st.length >= 1);
+      const lg = await exec(srv, { action: 'login', staff_id: st[0].ID, ...(st[0].PIN ? { pin: String(st[0].PIN) } : {}) });
+      assert.equal(lg.ok, true, JSON.stringify(lg));
+    } finally {
+      await srv.close();
     }
   });
 });
