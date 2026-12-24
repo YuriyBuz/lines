@@ -11,7 +11,7 @@
 var LinesCore = (function () {
   'use strict';
 
-  var VERSION = '1.2.0';
+  var VERSION = '1.3.0';
   var MIN = 60000, HOUR = 3600000, DAY = 86400000;
   var FUTURE_SLACK = 2 * MIN;            // допуск на розбіжність годинників клієнта
   var MAX_BACKDATE = 45 * DAY;           // найдавніший час події / чек-листа / показника з клієнта
@@ -19,6 +19,11 @@ var LinesCore = (function () {
   var ADMIN_TOKEN_HOURS = 8;             // найдовший строк токена входу в «Керівництво» (далі PIN питають знову)
   var ORDER_WINDOW = 45 * DAY;           // вікно пошуку опорної події для записів «із минулого»
   var ID_RE = /^[A-Za-z0-9_.:\-]{1,80}$/;
+  /* датчики ліній (контролер → дія ingest) */
+  var SENSOR_MAX_CH = 16;                // найбільший номер входу контролера
+  var SENSOR_MAX_DELTA = 1000000;        // більше імпульсів за одне повідомлення — збій лічильника, не продукція
+  var SENSOR_STRONG_COUNT = 10;          // запуск не з «Простою» (з «Не працює», налаштування, ремонту, ТО, миття):
+  var SENSOR_STRONG_SEC = 60;            // … не менше стількох імпульсів і стільки секунд стабільного потоку
   var PIN_RE = /^\d{4,8}$/;
   var DEMO_SECRET = 'lines-demo-secret';   // типовий секрет (демо, тести); справжній передає хост — env.secret
 
@@ -240,9 +245,25 @@ var LinesCore = (function () {
     if (off2 !== off) t = guess - off2;
     return new Date(t);
   }
+  /* ключ контролера: 32 символи без схожих на вигляд (I/l/O/0/1). Хост із власним джерелом випадковості (Apps Script)
+     передає env.keygen; тут — crypto браузера / Node, а без нього (лише демо й тести) — Math.random */
+  var KEY_ABC = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  var KEY_RE = /^[A-Za-z0-9]{24,64}$/;
+  function defKeygen() {
+    var s = '', i;
+    if (typeof crypto !== 'undefined' && crypto && typeof crypto.getRandomValues === 'function') {
+      while (s.length < 32) {
+        var b = crypto.getRandomValues(new Uint8Array(48));
+        for (i = 0; i < b.length && s.length < 32; i++) if (b[i] < 228) s += KEY_ABC.charAt(b[i] % 57);
+      }
+      return s;
+    }
+    while (s.length < 32) s += KEY_ABC.charAt(Math.floor(Math.random() * 57));
+    return s;
+  }
   function defaultEnv() {
     return { now: function () { return new Date(); }, uuid: uuid, dayKey: defDayKey, dayStart: defDayStart, parts: null, custom: false,
-      secret: DEMO_SECRET, ownSecret: false };
+      secret: DEMO_SECRET, ownSecret: false, keygen: defKeygen };
   }
   function makeEnv(e) {
     e = e || {};
@@ -260,7 +281,8 @@ var LinesCore = (function () {
       // власні dayKey/dayStart (напр. Utilities у GAS) — тоді Intl не використовуємо взагалі
       custom: dk !== defDayKey || ds !== defDayStart,
       secret: own ? e.secret : DEMO_SECRET,
-      ownSecret: own
+      ownSecret: own,
+      keygen: typeof e.keygen === 'function' ? e.keygen : d.keygen
     };
   }
   /* часовий пояс: сам пояс → його застарілий/новий синонім (старі ICU не знають Europe/Kyiv) → null */
@@ -340,7 +362,8 @@ var LinesCore = (function () {
     notice_kind: { digest: 'Щоденний звіт', due: 'Настав строк ТО', checklist: 'Зауваження в чек-листі', repair: 'Ремонт / аварійна зупинка', security: 'Безпека входу', test: 'Тест' },
     notice_status: { sent: 'Надіслано', error: 'Помилка', preview: 'Демо: не надсилалося' },
     // як підтверджено особу автора запису (порожньо — запис, зроблений до появи підтвердження)
-    auth: { pin: 'PIN', none: 'Без PIN', offline: 'Офлайн, PIN не перевірено', unverified: 'Не підтверджено', unknown: 'Немає в списку персоналу' },
+    auth: { pin: 'PIN', none: 'Без PIN', offline: 'Офлайн, PIN не перевірено', unverified: 'Не підтверджено', unknown: 'Немає в списку персоналу',
+      sensor: 'Датчик' },
     staff_source: { ref: 'Довідник', manual: 'Вручну' },
     // допоміжні набори (не зберігаються в таблицях як enum)
     pin_policy: { if_set: 'Питати PIN, якщо він є', required: 'Без PIN не працює ніхто', off: 'Не питати PIN' },
@@ -520,7 +543,9 @@ var LinesCore = (function () {
       col('reason', 'Причина'), col('product', 'Продукт / формат'), col('operator', 'Оператор'),
       col('staff_id', 'ID працівника', 'id'), col('note', 'Примітка'), col('ref_id', 'Повʼязаний запис', 'id'),
       col('prev_state', 'Попередній стан', 'enum:state'), col('cum_h', 'Мотогодини лінії', 'num'),
-      col('starts', 'Запусків', 'num'), col('flag', 'Позначка', 'enum:flag')].concat(logTail()) },
+      col('starts', 'Запусків', 'num'), col('flag', 'Позначка', 'enum:flag'),
+      // причину простою, який зафіксував датчик (або записаного без причини), вказують окремо — дія event_reason
+      col('reason_by', 'Хто вказав причину'), col('reason_auth', 'Причину підтверджено', 'enum:auth')].concat(logTail()) },
     checks: { sheet: 'Чек-листи', pk: 'id', kind: 'log', cols: [
       col('id', 'ID', 'id'), col('ts', 'Завершено', 'date'), col('started', 'Розпочато', 'date'),
       col('line_id', 'ID лінії', 'id'), col('occasion', 'Коли', 'enum:occasion'), col('operator', 'Оператор'),
@@ -551,6 +576,41 @@ var LinesCore = (function () {
       col('mode', 'Тип обліку', 'enum:meter_mode'), col('operator', 'Оператор'), col('staff_id', 'ID працівника', 'id'),
       col('event_id', 'ID події', 'id'),
       col('note', 'Примітка'), col('reset', 'Лічильник скинуто / замінено', 'bool')].concat(logTail()) },
+    /* «Контролери»: пристрої в шафі, що надсилають лічильники датчиків (дія ingest). Ключ контролера в таблиці не
+       зберігається — лише ключований хеш (key_hash); сам ключ показується один раз (дія device_key) */
+    devices: { sheet: 'Контролери', pk: 'id', kind: 'config', cols: [
+      col('id', 'ID', 'id'), col('name', 'Назва'), col('place', 'Де встановлено'), col('notes', 'Примітки'),
+      col('sort', 'Порядок', 'num'), col('active', 'Активний', 'bool', { def: true }), col('created', 'Створено', 'date'),
+      col('key_hash', 'Ключ (хеш)', 'str', { service: true, secret: true }), col('key_set', 'Ключ видано', 'date', SRV),
+      col('seen', 'Останній звʼязок', 'date', SRV), col('boot', 'Запуск контролера', 'str', SRV),
+      col('seq', 'Номер повідомлення', 'num', SRV), col('fw', 'Прошивка', 'str', SRV),
+      col('rssi', 'Wi-Fi, дБм', 'num', SRV), col('up', 'Без перезапуску, с', 'num', SRV),
+      col('boot_prev', 'Попередній запуск', 'str', SRV)] },
+    /* «Датчики»: вхід контролера → лінія. Службові стовпці — поточні лічильники (їх веде ingest):
+       raw* — останні наростаючі значення контролера (від його запуску); total — усього імпульсів від початку обліку;
+       pend / pend_since — імпульси, що ще не підтвердили запуск; day / day_qty — випуск за добу заводу;
+       h_* — поточна година (завершена година переходить в аркуш «Випуск») */
+    sensors: { sheet: 'Датчики', pk: 'id', kind: 'config', cols: [
+      col('id', 'ID', 'id'), col('device_id', 'ID контролера', 'id'), col('channel', 'Вхід', 'num'),
+      col('line_id', 'ID лінії', 'id'), col('name', 'Назва'), col('unit_label', 'Од. виміру'),
+      col('factor', 'Одиниць на імпульс', 'num'), col('stop_sec', 'Простій після, с', 'num'),
+      col('start_count', 'Імпульсів для запуску', 'num'), col('micro_sec', 'Мікрозупинка від, с', 'num'),
+      col('meter_id', 'ID лічильника', 'id'), col('sort', 'Порядок', 'num'),
+      col('active', 'Активний', 'bool', { def: true }), col('created', 'Створено', 'date'),
+      col('seen', 'Останні дані', 'date', SRV), col('raw', 'Лічильник контролера', 'num', SRV),
+      col('raw_gaps', 'Мікропауз контролера', 'num', SRV), col('raw_gap_s', 'Мікропаузи контролера, с', 'num', SRV),
+      col('total', 'Усього імпульсів', 'num', SRV), col('last_pulse', 'Останній імпульс', 'date', SRV),
+      col('pend', 'Імпульсів до запуску', 'num', SRV), col('pend_since', 'Потік почався', 'date', SRV),
+      col('blocked_s', 'Перекрито, с', 'num', SRV), col('rate', 'Темп, од./хв', 'num', SRV),
+      col('day', 'Доба', 'str', SRV), col('day_qty', 'За добу', 'num', SRV),
+      col('h_ts', 'Поточна година', 'date', SRV), col('h_pulses', 'Імпульсів за годину', 'num', SRV),
+      col('h_qty', 'За годину', 'num', SRV), col('h_gaps', 'Мікрозупинок за годину', 'num', SRV),
+      col('h_gap_s', 'Мікрозупинки за годину, с', 'num', SRV)] },
+    /* «Випуск»: один рядок — одна завершена година одного датчика (ts — початок години) */
+    output: { sheet: 'Випуск', pk: 'id', kind: 'system', cols: [
+      col('id', 'ID', 'id'), col('ts', 'Година', 'date'), col('line_id', 'ID лінії', 'id'),
+      col('sensor_id', 'ID датчика', 'id'), col('pulses', 'Імпульсів', 'num'), col('qty', 'Кількість', 'num'),
+      col('gaps', 'Мікрозупинок', 'num'), col('gap_s', 'Мікрозупинки, с', 'num'), col('created', 'Записано', 'date')] },
     notices: { sheet: 'Сповіщення', pk: 'id', kind: 'system', cols: [
       col('id', 'ID', 'id'), col('ts', 'Час', 'date'), col('kind', 'Тип', 'enum:notice_kind'), col('key', 'Ключ'),
       col('to', 'Кому'), col('subject', 'Тема'), col('status', 'Статус', 'enum:notice_status'), col('error', 'Помилка')] },
@@ -559,10 +619,10 @@ var LinesCore = (function () {
       col('work_type', 'Вид', 'enum:work_type'), col('basis', 'Підстава'), col('status', 'Статус', 'enum:due_status'),
       col('rule_id', 'ID регламенту', 'id'), col('generated', 'Сформовано', 'date')] }
   };
-  var TABLES = ['settings', 'lines', 'units', 'items', 'meters', 'rules', 'staff',
-    'events', 'checks', 'answers', 'works', 'readings', 'notices', 'plan'];
+  var TABLES = ['settings', 'lines', 'units', 'items', 'meters', 'rules', 'staff', 'devices', 'sensors',
+    'events', 'checks', 'answers', 'works', 'readings', 'output', 'notices', 'plan'];
   var LOG_TABLES = ['events', 'checks', 'answers', 'works', 'readings'];
-  var EDITABLE = { lines: 1, units: 1, items: 1, meters: 1, rules: 1, staff: 1 };
+  var EDITABLE = { lines: 1, units: 1, items: 1, meters: 1, rules: 1, staff: 1, devices: 1, sensors: 1 };
   var COLS = {}, ALTS = {};
   (function () {
     for (var t in SCHEMA) {
@@ -610,6 +670,11 @@ var LinesCore = (function () {
     { key: 'pin_policy', type: 'choice', def: 'if_set', values: ['if_set', 'required', 'off'],
       note: 'PIN на планшеті: if_set — питати в тих, у кого він є; required — без PIN не працює ніхто; off — не питати' },
     { key: 'operator_session_hours', type: 'num', def: 14, min: 1, max: 72, note: 'Скільки годин діє вхід працівника на планшеті' },
+    // датчики ліній (аркуші «Контролери» і «Датчики»); пороги можна задати й окремо для датчика
+    { key: 'sensor_stop_sec', type: 'num', def: 120, min: 20, max: 3600, int: true, note: 'Датчик лінії: скільки секунд без продукції вважати простоєм' },
+    { key: 'sensor_start_count', type: 'num', def: 3, min: 1, max: 1000, int: true, note: 'Датчик лінії: скільки імпульсів після простою підтверджують, що лінія запрацювала' },
+    { key: 'sensor_offline_min', type: 'num', def: 12, min: 2, max: 1440, int: true, note: 'Через скільки хвилин без звʼязку з контролером показувати «датчик не на звʼязку»' },
+    { key: 'sensor_block_sec', type: 'num', def: 30, min: 5, max: 3600, int: true, note: 'Датчик перекрито довше стількох секунд — попередження про застрягання або несправність датчика' },
     { key: 'sheet_url', type: 'str', def: '', admin: true, service: true, note: 'Посилання на таблицю (заповнюється автоматично)' },
     { key: 'staff_synced_at', type: 'str', def: '', admin: true, service: true, note: 'Коли персонал востаннє оновлено з довідника (заповнюється автоматично)' },
     { key: 'staff_sync_note', type: 'str', def: '', admin: true, service: true, note: 'Підсумок останнього оновлення персоналу з довідника (заповнюється автоматично)' }
@@ -901,7 +966,8 @@ var LinesCore = (function () {
     BAD_PIN: 'Невірний PIN',
     PIN_REQUIRED: 'Введіть PIN',
     PIN_NOT_SET: 'Для вас не задано PIN — зверніться до адміністратора',
-    NO_ACCESS: 'Немає доступу до обліку ліній — зверніться до керівника'
+    NO_ACCESS: 'Немає доступу до обліку ліній — зверніться до керівника',
+    BAD_DEVICE: 'Невідомий контролер або невірний ключ контролера'
   };
   function AppError(code, message) {
     var e = new Error(message || ERR_MSG[code] || code);
@@ -921,11 +987,14 @@ var LinesCore = (function () {
 
   /* дії API: write — змінює дані (хост бере store.lock); admin — потрібні права керівника (особистий вхід із PIN
      або аварійний PIN власника); solo — лише окремим запитом, не в пакеті (login — хост обмежує кількість спроб;
-     staff_sync — хост сам читає довідник); host — хост додає до запиту дані (staff_sync: req._ref) */
+     staff_sync — хост сам читає довідник); host — хост додає до запиту дані (staff_sync: req._ref);
+     device — запит контролера: замість токена планшетів його підтверджує ключ контролера (перевіряє ядро) */
   var ACTIONS = {
     ping: {}, bootstrap: {}, line: {}, check_detail: {}, history: {}, dashboard: {}, plan: {},
     login: { solo: true },
     event: { write: true }, checklist: { write: true }, work: { write: true }, reading: { write: true }, batch: { write: true },
+    event_reason: { write: true },
+    ingest: { write: true, device: true, solo: true }, device_key: { admin: true, write: true, solo: true },
     admin_check: { admin: true }, save: { admin: true, write: true }, remove: { admin: true, write: true },
     'void': { admin: true, write: true }, settings_save: { admin: true, write: true },
     digest_preview: { admin: true }, notices: { admin: true }, recompute: { admin: true, write: true },
@@ -2168,7 +2237,10 @@ var LinesCore = (function () {
     function publicRule(r, admin) { var o = copy(r); if (!admin) delete o.notify; return o; }
     function adminView(t, o) {
       if (t === 'staff') return publicStaff(o, true);
-      return copy(o);
+      var r = copy(o);
+      // хеш ключа контролера клієнтам не віддаємо — лише «ключ видано»
+      if (t === 'devices') { r.has_key = !!o.key_hash; delete r.key_hash; }
+      return r;
     }
     function bootstrap(ctx) {
       ctx = ctx || {};
@@ -2202,6 +2274,10 @@ var LinesCore = (function () {
           return c.use || c.admin;
         }).sort(bySort).map(function (s) { return publicStaff(s, admin); }),
         status: status,
+        // датчики ліній: {line_id: стан датчика}; керівнику — ще й довідники «Контролери» і «Датчики»
+        sensors: sensorsByLine(now, lineOk),
+        devices: admin ? tbl('devices').slice().sort(bySort).map(function (d) { return adminView('devices', d); }) : undefined,
+        sensor_rows: admin ? tbl('sensors').slice().sort(bySort).map(copy) : undefined,
         due: dueList(now),
         avg_h: copy(dc.avgH),
         avg_meter: copy(dc.avgM),
@@ -2234,7 +2310,12 @@ var LinesCore = (function () {
         events: evs.slice().sort(descTs), checks: checks.slice().sort(descTs),
         works: works.slice().sort(descTs), readings: readings.slice().sort(descTs),
         timeline: segs.map(function (s) { return { state: s.state, from: s.from, to: s.to, hours: s.hours, product: s.product, reason: s.reason }; }),
-        days: dayList
+        days: dayList,
+        // датчик лінії та випуск по годинах (поточна година — live: true)
+        sensor: sensorsByLine(now, (function () { var o = {}; o[line.id] = 1; return o; })())[line.id] || null,
+        output: outputRows(from, (function () { var o = {}; o[line.id] = 1; return o; })()).map(function (r) {
+          return { ts: r.ts, qty: r.qty || 0, pulses: r.pulses || 0, gaps: r.gaps || 0, gap_s: r.gap_s || 0, live: !!r.live };
+        })
       };
     }
     function checkDetail(p) {
@@ -2332,7 +2413,9 @@ var LinesCore = (function () {
         issues: issuesData(from, live ? end : new Date(end.getTime() - 1), ids, data, 30),
         auth_weak: weakAuth(from, live ? end : new Date(end.getTime() - 1), ids, data, 30),
         due: dueList(now),
-        status: status
+        status: status,
+        sensors: sensorsByLine(now),
+        output: outputData(from, end, lines)
       };
     }
     function noticesList(p) {
@@ -2967,6 +3050,307 @@ var LinesCore = (function () {
       return { ok: true, lines: n.lines, rules: n.rules, meters: n.meters };
     }
 
+    /* ---------- датчики ліній: контролер (ingest), випуск, причина простою ---------- */
+    /* ключований хеш ключа контролера (у таблиці — лише він) */
+    function devMac(id, key) { return hmac(env.secret, 'dev|' + id + '|' + key); }
+    /* контролер за ID і ключем із запиту; будь-яка невідповідність — одна відповідь BAD_DEVICE */
+    function deviceOf(p) {
+      var id = toStr(p && p.dev), key = toStr(p && p.key);
+      var d = id && id.length <= 80 && key && key.length <= 200 ? find('devices', id) : null;
+      if (!d || !d.active || !d.key_hash || !safeEq(devMac(d.id, key), d.key_hash)) throw AppError('BAD_DEVICE');
+      return d;
+    }
+    /* новий ключ контролера: відповідь — єдине місце, де ключ видно; попередній ключ одразу перестає діяти */
+    function deviceKey(p) {
+      var d = find('devices', toStr(p && p.id));
+      if (!d) throw notFound('Контролер не знайдено: ' + toStr(p && p.id));
+      var key = toStr(env.keygen());
+      if (!KEY_RE.test(key)) throw new Error('Ключ контролера не створено');
+      patchRows('devices', [{ id: d.id, key_hash: devMac(d.id, key), key_set: nowD() }]);
+      return { ok: true, id: d.id, key: key };
+    }
+    function hourOf(ms) { return Math.floor(ms / HOUR) * HOUR; }
+    function secOf(ms) { return Math.floor(ms / 1000) * 1000; }
+    function sensorDev(d, s) { return txt('Датчик · ' + (d.name || d.id) + ' · вхід ' + s.channel, 120); }
+    function countOrNull(v) { var n = toNum(v); return n === null || n < 0 ? null : Math.floor(n); }
+    /* канали з запиту: масив ch = [[n, idle, first, gaps, gap_s, blk], …] або стислий рядок c = «n.idle.first.gaps.gap_s.blk_…»;
+       відʼємне або порожнє значення — «немає» */
+    function parseChannels(p) {
+      var src = p.ch, out = [];
+      if (!Array.isArray(src)) {
+        var s = toStr(isBlank(p.c) ? p.ch : p.c);
+        if (!s) throw bad('Не передано канали контролера (c або ch)');
+        if (s.length > 2000) throw bad('Задовгий список каналів');
+        src = s.split('_').map(function (x) { return x.split('.'); });
+      }
+      if (!src.length || src.length > SENSOR_MAX_CH) throw bad('Каналів контролера має бути від 1 до ' + SENSOR_MAX_CH);
+      for (var i = 0; i < src.length; i++) {
+        var a = Array.isArray(src[i]) ? src[i] : [src[i]], n = countOrNull(a[0]);
+        if (n === null) throw bad('Канал ' + (i + 1) + ': лічильник має бути невідʼємним числом');
+        out.push({ n: n, idle: countOrNull(a[1]), first: countOrNull(a[2]), gaps: countOrNull(a[3]) || 0,
+          gap_s: countOrNull(a[4]) || 0, blk: countOrNull(a[5]) || 0 });
+      }
+      return out;
+    }
+    /* delta імпульсів, що сталися між a і b (мс), — по годинах: [{h — початок години, n}] у порядку часу */
+    function spreadPulses(delta, a, b) {
+      if (!(delta > 0)) return [];
+      if (!(a > b - 31 * DAY)) a = b - 31 * DAY;
+      var h1 = hourOf(a), h2 = hourOf(b);
+      if (h1 >= h2 || !(b > a)) return [{ h: h2, n: delta }];
+      var out = [], left = delta, span = b - a;
+      for (var h = h1; h < h2; h += HOUR) {
+        var n = Math.min(left, Math.round(delta * (Math.min(h + HOUR, b) - Math.max(h, a)) / span));
+        if (n > 0) { out.push({ h: h, n: n }); left -= n; }
+      }
+      if (left > 0) out.push({ h: h2, n: left });
+      return out;
+    }
+    function outputRow(s, B, now) {
+      return assign(blank('output'), { id: s.id + '.' + new Date(B.ts).toISOString().slice(0, 13).replace(/[-T]/g, ''),
+        ts: new Date(B.ts), line_id: s.line_id, sensor_id: s.id, pulses: B.pulses, qty: r4(B.qty), gaps: B.gaps, gap_s: B.gap_s,
+        created: now });
+    }
+    /* випуск датчика за завершену добу заводу → показник «Приріст» повʼязаного лічильника (ідемпотентно за id) */
+    function sensorDayReading(s, day, qty) {
+      var m = s.meter_id && day && qty > 0 ? find('meters', s.meter_id) : null;
+      if (!m) return;
+      var K = kit(), name = s.name || s.id;
+      try {
+        addReadingI({ id: 'sn.' + s.id.replace(/[^A-Za-z0-9_.:\-]/g, '_').slice(0, 60) + '.' + day, meter_id: m.id, value: r4(qty),
+          mode: 'inc', ts: new Date(K.start(keyAdd(day, 1)).getTime() - 1000), device: txt('Датчик · ' + name, 120),
+          note: 'Автоматично з датчика «' + name + '» за ' + K.fmtD(K.start(day)) }, {}, MAX_BACKDATE_WORK, 'sensor');
+      } catch (e) { /* показник не записано (напр. доба давніша за рік) — облік датчика це не зупиняє */ }
+    }
+    function diffPatch(row, nx) {
+      var p = { id: row.id }, n = 0;
+      for (var k in nx) if (has(nx, k) && !sameVal(nx[k], row[k])) { p[k] = nx[k]; n++; }
+      return n ? p : null;
+    }
+    function sensorEvent(line, d, s, state, tsMs) {
+      return addEventI({ line_id: line.id, state: state, ts: new Date(tsMs), device: sensorDev(d, s) }, {}, 'sensor');
+    }
+    /* один датчик, одне повідомлення контролера: приріст імпульсів → стан лінії → година й доба випуску.
+       x — канал {n, idle, first, gaps, gap_s, blk}; prevSeen — коли оброблено попереднє повідомлення контролера (мс);
+       outRows — сюди додаються завершені години (рядки «Випуск»). → {patch — зміни службових стовпців | null, events} */
+    function sensorStep(d, s, x, now, sameBoot, prevSeen, outRows) {
+      var t = secOf(now.getTime()), S = settings(), K = kit(), nx = {}, events = 0;
+      var known = !!s.seen, delta = 0, dGaps = 0, dGapS = 0;
+      if (known && sameBoot) {
+        // лічильник контролера зменшився без перезапуску — просто новий відлік, без приросту
+        if (x.n >= (s.raw || 0)) {
+          delta = x.n - (s.raw || 0);
+          dGaps = Math.max(0, x.gaps - (s.raw_gaps || 0));
+          dGapS = Math.max(0, x.gap_s - (s.raw_gap_s || 0));
+        }
+      } else if (known) { delta = x.n; dGaps = x.gaps; dGapS = x.gap_s; }     // контролер перезапустився: усе від запуску — нове
+      if (delta > SENSOR_MAX_DELTA) { delta = 0; dGaps = 0; dGapS = 0; }
+      nx.raw = x.n; nx.raw_gaps = x.gaps; nx.raw_gap_s = x.gap_s; nx.blocked_s = x.blk;
+      var lastPulse = s.last_pulse ? s.last_pulse.getTime() : null, firstPulse = null;
+      if (!known) {
+        // перші дані датчика: лише початок відліку — накопичене контролером раніше у випуск не йде
+        nx.last_pulse = x.idle === null ? null : new Date(t - x.idle * 1000);
+        nx.total = s.total || 0; nx.pend = 0; nx.pend_since = null; nx.rate = 0; nx.seen = now;
+        return { patch: diffPatch(s, nx), events: 0 };
+      }
+      var floor = prevSeen === null ? s.seen.getTime() : prevSeen;        // нові імпульси — не раніше попередніх даних
+      if (floor > t) floor = t;
+      if (delta > 0) {
+        lastPulse = clamp(x.idle === null ? t : t - x.idle * 1000, floor, t);
+        firstPulse = clamp(x.first === null ? floor : t - x.first * 1000, floor, lastPulse);
+        nx.last_pulse = new Date(lastPulse);
+        nx.total = (s.total || 0) + delta;
+      }
+      var line = s.line_id ? find('lines', s.line_id) : null;
+      var pend = s.pend || 0, pendSince = s.pend_since ? s.pend_since.getTime() : null;
+      if (line && line.active) {
+        var stopMs = (s.stop_sec > 0 ? s.stop_sec : S.sensor_stop_sec) * 1000;
+        var need = s.start_count > 0 ? Math.round(s.start_count) : S.sensor_start_count;
+        var st = line.cur_state || 'off', since = line.cur_since ? line.cur_since.getTime() : -Infinity;
+        var wasRun = st === 'run', minTs = t - MAX_BACKDATE + DAY;        // давнішого часу подія не прийме (clampTs)
+        if (st !== 'run') {
+          // стан змінили вручну після початку потоку — відлік потоку заново
+          if (pend > 0 && (pendSince === null || pendSince < since)) { pend = 0; pendSince = null; }
+          // імпульси до початку чинного стану (напр. до ручного «Простою») запуску не підтверджують
+          if (delta > 0 && lastPulse > since) {
+            if (!pend) pendSince = Math.max(firstPulse, since, minTs);
+            pend += delta;
+          }
+          if (pend > 0) {
+            // з «Простою» досить кількох імпульсів; з інших станів — лише стабільний потік (пробні вироби під час
+            // налаштування чи рука перед датчиком лінію не «запускають»)
+            var ok = st === 'stop' ? pend >= need
+              : pend >= Math.max(need, SENSOR_STRONG_COUNT) && lastPulse - pendSince >= SENSOR_STRONG_SEC * 1000;
+            if (ok) {
+              sensorEvent(line, d, s, 'run', pendSince);
+              events++; st = 'run'; since = pendSince; pend = 0; pendSince = null;
+            } else if (lastPulse === null || t - lastPulse >= stopMs) { pend = 0; pendSince = null; }     // потік не підтвердився
+          }
+        } else { pend = 0; pendSince = null; }
+        if (st === 'run') {
+          // продукції немає довше порога: простій почався з останнього імпульсу (або з початку «Працює», якщо імпульсів не було)
+          var ref = Math.max(lastPulse === null ? -Infinity : lastPulse, since, minTs);
+          if (t - ref >= stopMs) { sensorEvent(line, d, s, 'stop', ref); events++; st = 'stop'; }
+        }
+        // мікрозупинка — пауза, що почалася й закінчилася в «Працює»; паузу, яка стала простоєм, двічі не рахуємо
+        if (!(wasRun && st === 'run' && !events)) { dGaps = 0; dGapS = 0; }
+      } else { pend = 0; pendSince = null; dGaps = 0; dGapS = 0; }
+      nx.pend = pend; nx.pend_since = pendSince === null ? null : new Date(pendSince);
+      // година й доба випуску
+      var factor = s.factor > 0 ? s.factor : 1;
+      var B = { ts: s.h_ts ? s.h_ts.getTime() : null, pulses: s.h_pulses || 0, qty: s.h_qty || 0, gaps: s.h_gaps || 0, gap_s: s.h_gap_s || 0 };
+      var day = s.day || '', dayQty = s.day_qty || 0;
+      var flushH = function () {
+        if (B.ts !== null && (B.pulses > 0 || B.gaps > 0)) outRows.push(outputRow(s, B, now));
+        B = { ts: null, pulses: 0, qty: 0, gaps: 0, gap_s: 0 };
+      };
+      var flushD = function () { sensorDayReading(s, day, dayQty); day = ''; dayQty = 0; };
+      var put = function (h, n, g, gs) {
+        if (B.ts !== null && h > B.ts) flushH();
+        if (B.ts === null) B.ts = h;
+        B.pulses += n; B.qty = r4(B.qty + n * factor); B.gaps += g; B.gap_s += gs;
+        if (n > 0) {
+          var k = K.key(new Date(h));
+          if (day && k !== day) flushD();
+          day = k; dayQty = r4(dayQty + n * factor);
+        }
+      };
+      spreadPulses(delta, firstPulse, lastPulse).forEach(function (sh) { put(sh.h, sh.n, 0, 0); });
+      if (dGaps > 0 || dGapS > 0) put(hourOf(lastPulse === null ? t : lastPulse), 0, dGaps, dGapS);
+      if (B.ts !== null && hourOf(t) > B.ts) flushH();               // година минула — у «Випуск», не чекаючи наступного імпульсу
+      if (day && day < K.key(now)) flushD();                          // доба минула — показник лічильника
+      nx.h_ts = B.ts === null ? null : new Date(B.ts); nx.h_pulses = B.pulses; nx.h_qty = B.qty; nx.h_gaps = B.gaps; nx.h_gap_s = B.gap_s;
+      nx.day = day; nx.day_qty = dayQty;
+      if (prevSeen !== null) {
+        var el = (t - prevSeen) / MIN;
+        nx.rate = el >= 0.2 && el <= 20 ? r2(delta * factor / el) : 0;
+      }
+      var patch = diffPatch(s, nx);
+      if (patch) patch.seen = now;
+      return { patch: patch, events: events };
+    }
+    /* повідомлення контролера: наростаючі лічильники входів (див. docs/sensors.md). Ключ контролера перевіряється тут;
+       повтор або запізніле повідомлення (той самий boot, seq не більший за останній) підтверджується без обробки */
+    function ingest(p) {
+      p = p || {};
+      var d = deviceOf(p), now = nowD();
+      var boot = txt(p.boot, 40), seq = toNum(p.seq);
+      if (!boot) throw bad('Не передано номер запуску контролера (boot)');
+      if (seq === null || seq < 0) throw bad('Не передано номер повідомлення (seq)');
+      var chans = parseChannels(p);
+      var mine = tbl('sensors').filter(function (s) { return s.active && s.device_id === d.id; }).sort(bySort);
+      var res = { ok: true, t: Math.floor(now.getTime() / 1000), dev: d.id, events: 0, mg: chans.map(function () { return 0; }) };
+      var inRange = function (s) { return s.channel >= 1 && s.channel <= chans.length && s.channel === Math.floor(s.channel); };
+      mine.forEach(function (s) { if (inRange(s) && s.micro_sec > 0 && !res.mg[s.channel - 1]) res.mg[s.channel - 1] = Math.round(s.micro_sec); });
+      var sameBoot = d.boot === boot;
+      if (sameBoot && d.seq !== null && seq <= d.seq) { res.dup = true; return res; }
+      // запізніле повідомлення попереднього запуску (надійшло вже після перезапуску контролера): його лічильники
+      // «від запуску» враховано раніше — як новий запуск їх рахувати не можна
+      if (!sameBoot && d.boot_prev && d.boot_prev === boot) { res.dup = true; return res; }
+      var prevSeen = d.seen ? secOf(d.seen.getTime()) : null, used = {}, patches = [], outRows = [];
+      mine.forEach(function (s) {
+        if (!inRange(s) || has(used, s.channel)) return;
+        used[s.channel] = 1;
+        try {
+          var r = sensorStep(d, s, chans[s.channel - 1], now, sameBoot, prevSeen, outRows);
+          if (r.patch) patches.push(r.patch);
+          res.events += r.events;
+        } catch (e) {
+          // збій одного датчика не зупиняє інших: його лічильники не оновлено — наступне повідомлення врахує їх знову
+          res.failed = (res.failed || 0) + 1;
+        }
+      });
+      // спершу завершені години, потім лічильники датчиків: якщо між ними станеться збій, година запишеться вдруге
+      // з тим самим id (читання бере останній рядок), а не зникне
+      insertRows('output', outRows);
+      patchRows('sensors', patches);
+      var dp = { id: d.id, seen: now, boot: boot, seq: seq }, fw = txt(p.fw, 40), rssi = toNum(p.rssi), up = toNum(p.up);
+      if (!sameBoot && d.boot) dp.boot_prev = d.boot;
+      // версію прошивки й рівень сигналу контролер може не надсилати щоразу — тоді лишаються попередні
+      if (fw && fw !== d.fw) dp.fw = fw;
+      if (rssi !== null && rssi !== d.rssi) dp.rssi = Math.round(rssi);
+      if (up !== null && up >= 0) dp.up = Math.round(up);
+      patchRows('devices', [dp]);
+      return res;
+    }
+    function sensorOnline(d, now) {
+      return !!(d && d.active && d.seen && now.getTime() - d.seen.getTime() <= settings().sensor_offline_min * MIN);
+    }
+    /* стан датчика лінії для планшета й панелі керівника */
+    function sensorView(s, now) {
+      var S = settings(), d = find('devices', s.device_id), on = sensorOnline(d, now);
+      return { id: s.id, name: s.name, line_id: s.line_id, device_id: s.device_id, channel: s.channel, unit_label: s.unit_label || 'шт',
+        online: on, seen: d ? d.seen : null, last_pulse: s.last_pulse, rate: on ? (s.rate || 0) : null,
+        today: s.day === kit().key(now) ? (s.day_qty || 0) : 0,
+        hour: s.h_ts && s.h_ts.getTime() === hourOf(now.getTime()) ? (s.h_qty || 0) : 0,
+        blocked: on && (s.blocked_s || 0) >= S.sensor_block_sec, pending: on && (s.pend || 0) > 0 };
+    }
+    /* {line_id: стан датчика} — на лінію один активний датчик (якщо в таблиці їх кілька, діє перший за порядком) */
+    function sensorsByLine(now, lineOk) {
+      var out = {};
+      tbl('sensors').filter(function (s) { return s.active && s.line_id; }).sort(bySort).forEach(function (s) {
+        if (has(out, s.line_id) || (lineOk && !has(lineOk, s.line_id))) return;
+        out[s.line_id] = sensorView(s, now);
+      });
+      return out;
+    }
+    /* години випуску від from у порядку часу: рядки «Випуск» (повтор id — діє останній) і поточні години з «Датчики» */
+    function outputRows(from, lineOk) {
+      var f = toMs(from), byId = {}, order = [], live = {}, out = [];
+      tbl('sensors').forEach(function (s) {
+        if (!s.h_ts || !((s.h_pulses || 0) > 0 || (s.h_gaps || 0) > 0)) return;
+        live[s.id + '|' + s.h_ts.getTime()] = 1;
+        if (s.h_ts.getTime() >= f) {
+          out.push({ ts: s.h_ts, line_id: s.line_id, sensor_id: s.id, pulses: s.h_pulses || 0, qty: s.h_qty || 0,
+            gaps: s.h_gaps || 0, gap_s: s.h_gap_s || 0, live: true });
+        }
+      });
+      logSince('output', new Date(f)).forEach(function (r) { if (!has(byId, r.id)) order.push(r.id); byId[r.id] = r; });
+      order.forEach(function (id) {
+        var r = byId[id];
+        if (!has(live, r.sensor_id + '|' + r.ts.getTime())) out.push(r);
+      });
+      return out.filter(function (r) { return !lineOk || has(lineOk, r.line_id); }).sort(function (a, b) { return a.ts.getTime() - b.ts.getTime(); });
+    }
+    /* випуск і мікрозупинки ліній за період [from, to): {line_id: {qty, pulses, gaps, gap_s, by_day: {день: qty}}} —
+       лише для ліній із датчиком або з даними */
+    function outputData(from, to, lines) {
+      var K = kit(), A = toMs(from), B = toMs(to), ok = {}, res = {}, withSensor = {};
+      lines.forEach(function (l) { ok[l.id] = 1; res[l.id] = { qty: 0, pulses: 0, gaps: 0, gap_s: 0, by_day: {} }; });
+      tbl('sensors').forEach(function (s) { if (s.active && s.line_id) withSensor[s.line_id] = 1; });
+      outputRows(A, ok).forEach(function (r) {
+        var x = r.ts.getTime();
+        if (x < A || x >= B) return;
+        var o = res[r.line_id], k = K.key(r.ts);
+        o.qty = r4(o.qty + (r.qty || 0)); o.pulses += r.pulses || 0; o.gaps += r.gaps || 0; o.gap_s += r.gap_s || 0;
+        o.by_day[k] = r4((o.by_day[k] || 0) + (r.qty || 0));
+      });
+      for (var id in res) if (has(res, id) && !has(withSensor, id) && !res[id].pulses && !res[id].gaps) delete res[id];
+      return res;
+    }
+    /* причина простою, записаного без причини (його зафіксував датчик або причину не вказали одразу). Час і стан події
+       не змінюються; хто вказав причину і як підтверджено його особу — окремі стовпці. Уже вказану причину не замінює */
+    function eventReason(p) {
+      p = p || {};
+      var id = toStr(p.event_id);
+      if (!id) throw bad('Не вказано ID події');
+      var reason = txt(p.reason, 300);
+      if (!reason) throw bad('Вкажіть причину простою');
+      var ev = locateLog('events', id, asDate(p.ts));
+      if (!ev || ev.void) throw notFound('Подію не знайдено: ' + id);
+      if (ev.state !== 'stop') throw bad('Причину вказують лише для простою');
+      var now = nowD();
+      if (ev.reason) {
+        if (ev.reason === reason) return { ok: true, event: ev, status: statusFor(ev.line_id, now), duplicate: true };
+        throw bad('Причину цього простою вже вказано: «' + ev.reason + '»');
+      }
+      var patch = { id: ev.id, reason: reason, reason_by: whoName(p), reason_auth: authOf(p, now) }, note = txt(p.note, 2000);
+      if (note && !ev.note) patch.note = note;
+      patchRows('events', [patch]);
+      assign(ev, patch);
+      return { ok: true, event: ev, status: statusFor(ev.line_id, now) };
+    }
+
     /* ---------- ADMIN ---------- */
     function sameVal(a, b) {
       if (isDate(a) || isDate(b)) return isDate(a) && isDate(b) && a.getTime() === b.getTime();
@@ -3036,6 +3420,37 @@ var LinesCore = (function () {
           var emails = toEmails(o.notify), wrong = emails.filter(function (e) { return !isEmail(e); });
           if (wrong.length) throw bad('Невірний email: ' + wrong[0]);
           o.notify = emails.join(', ');
+          break;
+        }
+        case 'devices':
+          need(o.name, 'Вкажіть назву контролера');
+          break;
+        case 'sensors': {
+          need(o.device_id, 'Оберіть контролер');
+          if (!find('devices', o.device_id)) throw bad('Контролер не знайдено: ' + o.device_id);
+          if (o.channel === null || o.channel !== Math.floor(o.channel) || o.channel < 1 || o.channel > SENSOR_MAX_CH) {
+            throw bad('Вхід контролера — ціле число від 1 до ' + SENSOR_MAX_CH);
+          }
+          lineOf(o.line_id);
+          var inRange = function (v, a, b, name) { if (v !== null && (v < a || v > b)) throw bad('Поле «' + name + '» — від ' + a + ' до ' + b); };
+          inRange(o.factor, 0.0001, 100000, 'Одиниць на імпульс');
+          inRange(o.stop_sec, 20, 3600, 'Простій після, с');
+          inRange(o.start_count, 1, 1000, 'Імпульсів для запуску');
+          inRange(o.micro_sec, 2, 600, 'Мікрозупинка від, с');
+          if (o.meter_id) {
+            var sm = find('meters', o.meter_id);
+            if (!sm) throw bad('Лічильник не знайдено: ' + o.meter_id);
+            if (sm.line_id !== o.line_id) throw bad('Лічильник належить іншій лінії');
+          }
+          // вхід контролера й лінія — по одному активному датчику (стан лінії веде один датчик)
+          if (o.active) {
+            tbl('sensors').forEach(function (x) {
+              if (x.id === o.id || !x.active) return;
+              if (x.device_id === o.device_id && x.channel === o.channel) throw bad('Вхід ' + o.channel + ' цього контролера вже зайнятий датчиком «' + (x.name || x.id) + '»');
+              if (x.line_id === o.line_id) throw bad('На цій лінії вже є активний датчик «' + (x.name || x.id) + '»');
+            });
+          }
+          if (!o.name) o.name = 'Датчик · ' + lineName(o.line_id);
           break;
         }
         case 'staff':
@@ -3141,6 +3556,13 @@ var LinesCore = (function () {
         o.base_cum = cumAt(find('lines', o.line_id), now);
       }
       if (t === 'rules') applyRuleHelpers(o, row, existing, now);
+      // датчик перенесли на інший контролер / вхід / лінію або знову ввімкнули — відлік починається заново:
+      // перші дані лише фіксують початок, незавершена година й доба попередньої привʼязки не переносяться
+      if (t === 'sensors' && existing && (o.device_id !== existing.device_id || o.channel !== existing.channel ||
+          o.line_id !== existing.line_id || o.active !== existing.active)) {
+        assign(o, { seen: null, raw: null, raw_gaps: null, raw_gap_s: null, last_pulse: null, pend: null, pend_since: null,
+          blocked_s: null, rate: null, day: '', day_qty: null, h_ts: null, h_pulses: null, h_qty: null, h_gaps: null, h_gap_s: null });
+      }
       if (existing) {
         var patch = { id: o.id }, changed = false;
         for (var k in o) if (has(o, k) && k !== 'id' && !sameVal(o[k], existing[k])) { patch[k] = o[k]; changed = true; }
@@ -4027,6 +4449,9 @@ var LinesCore = (function () {
       checklist: addChecklist,
       work: addWork,
       reading: function (r, c) { return addReading(r, c); },
+      event_reason: eventReason,
+      ingest: ingest,
+      device_key: deviceKey,
       batch: batch,
       admin_check: function () { return { ok: true }; },
       save: saveRow,
@@ -4079,6 +4504,8 @@ var LinesCore = (function () {
       addChecklist: entry(addChecklist),
       addWork: entry(addWork),
       addReading: entry(addReading),
+      // запит контролера: ключ перевіряє хост ДО блокування (чужий запит не стає в чергу записів) → {ok} | помилка
+      deviceCheck: entry(function (req) { try { deviceOf(req); return { ok: true }; } catch (e) { return errorResponse(e); } }),
       // рядки регламенту / агрегатів, додані прямо в таблиці: READ-дія лише обчислила відлік у пам'яті →
       // хост (Server.gs) одразу записує його під блокуванням, інакше кожне оновлення планшета брало б «зараз»
       pendingInit: function () { return pendingInit; },

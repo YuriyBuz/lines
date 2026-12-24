@@ -9,7 +9,7 @@
 var App = (function () {
   'use strict';
 
-  var VERSION = '1.2.0';
+  var VERSION = '1.3.0';
   /* демо-дані (LinesCore.seedDemo): хто з демо-працівників має PIN — для підказок у вікнах входу демо-режиму */
   var DEMO_PINS = { S1: '1111', S7: '1234' };
   var esc = UI.esc, icon = UI.icon, fmt = UI.fmt;

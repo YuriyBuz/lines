@@ -98,7 +98,7 @@
    Лише оголошення var / function на верхньому рівні (порядок завантаження файлів не важливий).
    ===================================================================== */
 
-var SERVER_VERSION = '1.2.0';
+var SERVER_VERSION = '1.3.0';
 var LOCK_WAIT_MS = 25000;               // скільки чекати блокування перед відповіддю LOCKED
 var CHUNK_ROWS = 500;                   // since(): читання журналу знизу вгору порціями
 var UPDATE_GAP_ROWS = 50;               // update(): рядки ближче за це — одна група
@@ -115,6 +115,7 @@ var ADMIN_FAILS_LONG = 30;              // РІЗНИХ невірних ава�
 var LOGIN_FAILS_LONG = 80;              // РІЗНИХ невірних PIN на всіх людей разом за 6 годин — пауза перевірки PIN для всіх
 var LOCK_MANY = 3;                      // пауза в стількох людей за 6 годин — окремий лист «схоже на підбір»
 var REF_CHANGES_MAX = 6;                // підключень / відключень довідника персоналу із застосунку за 6 годин
+var DEVICE_MIN_SEC = 5;                 // той самий контролер частіше не обробляється (відповідь skipped)
 var LOGIN_LOCK_MS = 5000;               // скільки чекати блокування, щоб записати невдалу спробу без втрат
 var AUTH_SECRET_RE = /^[0-9a-f]{64}$/;  // секрет підпису (властивість скрипту AUTH_SECRET)
 var AUTH_FRESH_ = false;                // у цьому виконанні створено новий AUTH_SECRET (див. secretSync_)
@@ -132,6 +133,8 @@ var NOTE_SERVICE = 'Службовий стовпець: його заповню
 var NOTE_SECRET = 'PIN працівника (4–8 цифр, необовʼязково). Стовпець має формат «Звичайний текст» — PIN із нулем ' +
   'на початку (0427) зберігається як є; не змінюйте формат. PIN перевіряє сервер — на планшети він не передається. ' +
   'Якщо підключено довідник персоналу, PIN береться з довідника, а цей стовпець не діє.';
+var NOTE_KEY_HASH = 'Службовий стовпець: ключований хеш ключа контролера (сам ключ у таблиці не зберігається). Не змінюйте й не копіюйте — ' +
+  'новий ключ видає «Керівництво → Налаштування → Контролери» або меню «Облік ліній → Ключ контролера».';
 var NOTE_PIN_HASH = 'Службовий стовпець: ключований хеш PIN із довідника персоналу (сам PIN у цій таблиці не зберігається). ' +
   'Заповнюється під час оновлення з довідника. Не змінюйте й не копіюйте вручну.';
 var NOTE_STAFF_REF = 'Персонал підключено до довідника підприємства: людей, посади, ролі та PIN веде довідник, аркуш ' +
@@ -220,6 +223,8 @@ function handleRequest_(req) {
     stripRef_(req);
     var action = str_(req.action);
     var info = has_(LinesCore.ACTIONS, action) ? LinesCore.ACTIONS[action] : null;
+    // запит контролера (ingest): токена планшетів у нього немає — його підтверджує власний ключ контролера
+    if (info && info.device) return deviceAction_(req);
     var props = PropertiesService.getScriptProperties();
     var token = props.getProperty('API_TOKEN') || '';
     if (!token || !safeEq_(req.token, token)) {
@@ -292,6 +297,35 @@ function handleRequest_(req) {
     }
     return LinesCore.util.errorResponse(e);
   }
+}
+
+/* Запит контролера в шафі (дії з позначкою device — ingest, див. docs/sensors.md). Токена планшетів контролер не має:
+   він нічого не читає й не може писати від імені людей — лише передає лічильники своїх входів під власним ключем.
+     • ключ перевіряється ДО блокування (читається лише аркуш «Контролери»): чужий або помилковий запит не стає в
+       чергу записів. Лічильника невдалих спроб тут немає навмисно: ключ — 32 випадкові символи, підбором його не
+       вгадати, а спільна пауза дала б сторонньому спосіб зупинити прийом даних від справжнього контролера;
+     • той самий контролер частіше ніж раз на DEVICE_MIN_SEC не обробляється (skipped) — планшети не чекають через
+       контролер, що «зациклився»; лічильники наростаючі, тож пропущене повідомлення нічого не губить.
+   Сама обробка — під блокуванням, як будь-який запис (ядро там перевіряє ключ ще раз) */
+function deviceAction_(req) {
+  var cache = CacheService.getScriptCache();
+  var store = new SheetStore(), app = LinesCore.createApp(store, gasEnv_());
+  secretSync_(store, app);
+  var chk = app.deviceCheck(req);
+  if (!chk || !chk.ok) return chk || errOut_('BAD_DEVICE');
+  var id = str_(req.dev).slice(0, 80), gate = 'fl_dv_t_' + LinesCore.sha256('dv:' + id).slice(0, 32), recent = null;
+  try { recent = cache.get(gate); } catch (e) { recent = null; }
+  if (recent) return { ok: true, skipped: true, dev: id, t: Math.floor(Date.now() / 1000) };
+  var res = store.lock(function () {
+    var r = app.handle(req, { device: 'Контролер ' + id });
+    var list = takeNotify_(r);
+    if (list.length) {
+      try { deliver_(store, app, list); } catch (e) { console.error('Сповіщення не надіслано: ' + errText_(e)); }
+    }
+    return r;
+  });
+  if (res && res.ok) { try { cache.put(gate, '1', DEVICE_MIN_SEC); } catch (e2) { /* кеш недоступний — без обмеження частоти */ } }
+  return res;
 }
 
 /* Довідник персоналу в запит (req._ref) кладе лише сам сервер — після того, як прочитав його з таблиці підприємства.
@@ -773,6 +807,8 @@ function gasEnv_() {
     secret: secret,
     now: function () { return new Date(); },
     uuid: function () { return Utilities.getUuid().replace(/-/g, '').slice(0, 12); },
+    // ключ контролера: 32 символи з того самого джерела випадковості, що й токен доступу
+    keygen: function () { return newToken_() + newToken_().slice(0, 8); },
     // межі доби припадають на цілі хвилини — кеш за хвилиною точний
     dayKey: function (d, tz) {
       checkTz(tz);
@@ -1408,7 +1444,7 @@ SheetStore.prototype.format_ = function (t, sh, h, onlyCols, created) {
     if (!col) return;
     var head = sh.getRange(1, col);
     if (onlyCols) head.setFontWeight('bold');
-    if (c.service) head.setBackground(SERVICE_BG).setFontColor(SERVICE_FG).setNote(c.secret ? NOTE_PIN_HASH : NOTE_SERVICE);
+    if (c.service) head.setBackground(SERVICE_BG).setFontColor(SERVICE_FG).setNote(c.secret ? (t === 'devices' ? NOTE_KEY_HASH : NOTE_PIN_HASH) : NOTE_SERVICE);
     else {
       head.setBackground(HEAD_BG);
       if (c.secret) head.setNote(NOTE_SECRET);
@@ -1964,6 +2000,31 @@ function connectStaffRef(address) {
   });
 }
 
+/* меню: Ключ контролера — видати контролеру з аркуша «Контролери» новий ключ (попередній одразу перестає діяти).
+   Ключ показується один раз у вікні; у таблицю потрапляє лише його хеш, у журнал виконання — нічого.
+   З редактора / тесту — newDeviceKey('<ID контролера>') */
+function newDeviceKey(deviceId) {
+  return menu_('Ключ контролера', function () {
+    var ui = uiOrNull_(), given = deviceId, sheet = LinesCore.SCHEMA.devices.sheet;
+    if (given === undefined || given === null || typeof given === 'object') {
+      if (!ui) return { ok: false, message: 'Запустіть з меню таблиці «' + MENU_TITLE + ' → Ключ контролера».' };
+      var r = ui.prompt('Ключ контролера', 'Введіть ID контролера з аркуша «' + sheet + '» (напр. A5).\n\n' +
+        'Буде створено новий ключ; попередній ключ цього контролера перестане діяти.', ui.ButtonSet.OK_CANCEL);
+      if (r.getSelectedButton() !== ui.Button.OK) return { ok: false, cancelled: true };
+      given = r.getResponseText();
+    }
+    var id = str_(given);
+    if (!id) return { ok: false, message: 'Не вказано ID контролера.' };
+    var store = new SheetStore(), app = LinesCore.createApp(store, gasEnv_());
+    var res = store.lock(function () { return app.handle({ action: 'device_key', id: id }, { admin: true, device: 'меню таблиці' }); });
+    if (!res || !res.ok) return { ok: false, error: res && res.error, message: 'Ключ не створено. ' + ((res && res.message) || '') };
+    return { ok: true, id: res.id, key: res.key,
+      message: 'Ключ контролера «' + res.id + '»:\n\n' + res.key + '\n\nЗапишіть його в налаштування контролера зараз: вдруге ключ не ' +
+        'показується (у таблиці зберігається лише хеш). Якщо ключ загублено — створіть новий.',
+      log: 'Контролеру «' + res.id + '» видано новий ключ' };
+  });
+}
+
 /* меню: Оновити персонал з довідника (зараз, не чекаючи щогодинної задачі) */
 function syncStaffNow() {
   return menu_('Персонал із довідника', function () {
@@ -2126,6 +2187,7 @@ function onOpen(e) {
       .addItem('Підключити довідник персоналу', 'connectStaffRef')
       .addItem('Оновити персонал з довідника', 'syncStaffNow')
       .addItem('Зняти паузи входу', 'unlockLogins')
+      .addItem('Ключ контролера (датчики ліній)', 'newDeviceKey')
       .addSeparator()
       .addItem('Надіслати звіт зараз', 'sendDigestNow')
       .addItem('Перевірити строки ТО зараз', 'checkDueNow')

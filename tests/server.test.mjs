@@ -410,7 +410,7 @@ describe('setup()', () => {
     assert.equal(m.caption, 'Облік ліній');
     const items = m.items.filter((x) => !x.separator);
     assert.deepEqual(items.map((x) => x.caption), ['Початкове налаштування', 'Заповнити демо-даними',
-      'Підключити довідник персоналу', 'Оновити персонал з довідника', 'Зняти паузи входу', 'Надіслати звіт зараз',
+      'Підключити довідник персоналу', 'Оновити персонал з довідника', 'Зняти паузи входу', 'Ключ контролера (датчики ліній)', 'Надіслати звіт зараз',
       'Перевірити строки ТО зараз', 'Оновити «План ППР»', 'Перерахувати мотогодини', 'Архівувати старі чек-листи',
       'Вказати адресу веб-застосунку (/exec)', 'Показати токен і PIN']);
     assert.deepEqual(items.filter((x) => /довідник/.test(x.caption)).map((x) => x.fn), ['connectStaffRef', 'syncStaffNow']);
@@ -477,8 +477,8 @@ describe('HTTP: doGet / doPost, токен', () => {
     assert.deepEqual(P.post({ action: 'ping', token: 'wrong' }), { ok: true, version: LinesCore.VERSION });
     const r = P.ok(P.call('ping'));
     assert.equal(r.company, 'Foodline Production');
-    assert.equal(r.server, '1.2.0');
-    assert.equal(LinesCore.VERSION, '1.2.0');
+    assert.equal(r.server, '1.3.0');
+    assert.equal(LinesCore.VERSION, '1.3.0');
     assert.equal(r.now, new Date(NOW).toISOString());
   });
 
@@ -3939,10 +3939,10 @@ const V11_HEAD = {
 const V11_SETTINGS = ['company', 'tz', 'manager_emails', 'digest_hour', 'digest_mode', 'instant_due', 'instant_checklist', 'instant_repair', 'warn_days', 'warn_pct',
   'checklist_valid_hours', 'require_start_checklist', 'require_end_checklist', 'avg_window_days', 'plan_horizon_days', 'long_run_hours', 'refresh_sec', 'stop_reasons',
   'products', 'app_url', 'sheet_url'];
-/* нові у 1.2 стовпці — у тому порядку, в якому setup дописує їх праворуч */
+/* нові у 1.2 і 1.3 стовпці — у тому порядку, в якому setup дописує їх праворуч (порядок схеми) */
 const V12_ADDED = {
   staff: ['ПІБ коротко', 'Підрозділ', 'ID посади', 'Роль в обліку', 'Ролі доступу', 'PIN (хеш)', 'Джерело', 'Оновлено з довідника'],
-  events: ['Підтвердження особи', 'Хто анулював'],
+  events: ['Хто вказав причину', 'Причину підтверджено', 'Підтвердження особи', 'Хто анулював'],
   checks: ['Підтвердження особи', 'Хто анулював'],
   works: ['ID виконавця', 'Підтвердження особи', 'Хто анулював'],
   readings: ['ID працівника', 'Підтвердження особи', 'Хто анулював']
@@ -4021,7 +4021,7 @@ describe('оновлення з версії 1.1: таблиця старого 
   test('нові Core.gs і Server.gs уже вставлено, setup ще не запускали: планшети працюють, PIN діють, роль береться з «Посада»', () => {
     const P = v11Project();
     const b = P.ok(P.call('bootstrap'));
-    assert.equal(b.version, '1.2.0');
+    assert.equal(b.version, '1.3.0');
     assert.equal(b.settings.staff_ref, false);
     assert.equal(b.settings.company, 'ТОВ «Стара версія»');
     assert.deepEqual(b.staff.map((s) => [s.id, s.role, s.has_pin, s.can_use, s.can_admin]),
@@ -4056,7 +4056,8 @@ describe('оновлення з версії 1.1: таблиця старого 
     assert.equal(r.ok, true);
     assert.deepEqual(r.created, [], 'усі аркуші вже були');
     const added = LinesCore.SETTINGS_META.filter((m) => !m.service && !V11_SETTINGS.includes(m.key)).map((m) => m.key);
-    assert.deepEqual(added, ['staff_source', 'staff_ref_employees', 'staff_ref_positions', 'roles_use', 'roles_admin', 'roles_notify', 'pin_policy', 'operator_session_hours']);
+    assert.deepEqual(added, ['staff_source', 'staff_ref_employees', 'staff_ref_positions', 'roles_use', 'roles_admin', 'roles_notify', 'pin_policy', 'operator_session_hours',
+      'sensor_stop_sec', 'sensor_start_count', 'sensor_offline_min', 'sensor_block_sec']);
     assert.equal(r.settings_added, added.length);
     assert.equal(r.roles_copied, 4);
     assert.equal(r.staff_sync, null);
@@ -4065,7 +4066,7 @@ describe('оновлення з версії 1.1: таблиця старого 
     assert.equal(P.pin, pin);
     assert.match(P.I.properties().AUTH_SECRET, /^[0-9a-f]{64}$/);
     assert.match(r.message, /Аркуш «Персонал»: роль перенесено зі стовпця «Посада» у «Роль в обліку» — рядків: 4\./);
-    assert.match(r.message, /Налаштувань додано: 8\./);
+    assert.match(r.message, /Налаштувань додано: 12\./);
     assert.match(r.message, /Підключити довідник персоналу/);
     // заголовки: старі стовпці на своїх місцях, нові — праворуч; сітка — під нову ширину
     for (const t of Object.keys(V11_HEAD)) {
@@ -4237,7 +4238,7 @@ describe('dev-server: вигаданий довідник персоналу (--
       assert.deepEqual([srv.ref.id, srv.ref.url], [REF.id, REF.url]);
       assert.deepEqual(srv.ref.state(), { people: 12, positions: 6, access: true });
       // /exec
-      assert.equal((await exec(srv, { action: 'ping' })).server, '1.2.0');
+      assert.equal((await exec(srv, { action: 'ping' })).server, '1.3.0');
       const b = await exec(srv, { action: 'bootstrap' });
       assert.equal(b.ok, true);
       assert.equal(b.settings.staff_ref, true);

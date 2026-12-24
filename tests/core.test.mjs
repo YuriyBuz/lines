@@ -91,7 +91,7 @@ function hasDate(o) {
 
 describe('модуль і середовища виконання', () => {
   test('публічний інтерфейс', () => {
-    assert.equal(LinesCore.VERSION, '1.2.0');
+    assert.equal(LinesCore.VERSION, '1.3.0');
     for (const k of ['SCHEMA', 'LABELS', 'DEFAULT_SETTINGS', 'TABLES', 'norm', 'denorm', 'label', 'MemoryStore', 'createApp', 'seedDemo', 'sha256', 'hmac', 'util']) {
       assert.ok(k in LinesCore, k);
     }
@@ -102,7 +102,7 @@ describe('модуль і середовища виконання', () => {
   test('виконується як глобальний скрипт Apps Script (один var LinesCore, без module)', () => {
     const ctx = loadCoreAsGlobalScript();
     assert.equal(typeof ctx.LinesCore, 'object');
-    assert.equal(ctx.LinesCore.VERSION, '1.2.0');
+    assert.equal(ctx.LinesCore.VERSION, '1.3.0');
     const names = Object.keys(ctx).filter((k) => k !== 'LinesCore');
     assert.deepEqual(names, [], 'ядро не повинно створювати інших глобальних імен');
     const app = ctx.LinesCore.createApp(new ctx.LinesCore.MemoryStore(), {});
@@ -1312,7 +1312,7 @@ describe('bootstrap', () => {
     f.ok(f.admin('remove', { table: 'lines', id: 'L2' }));
     const b = f.ok(f.call('bootstrap'));
     for (const k of ['version', 'now', 'settings', 'lines', 'units', 'items', 'meters', 'rules', 'staff', 'status', 'due', 'avg_h']) assert.ok(k in b, k);
-    assert.equal(b.version, '1.2.0');
+    assert.equal(b.version, '1.3.0');
     assert.equal(b.now, '2026-09-15T12:00:00.000Z');
     assert.ok(!hasDate(b));
     assert.deepEqual(b.lines.map((l) => l.id), ['L1'], 'неактивні лінії — лише для керівника');
@@ -3607,7 +3607,7 @@ describe('v1.2: права керівника — особистий вхід і
 describe('v1.2: підтвердження особи в записах (auth)', () => {
   test('мітки рівнів і стовпці журналів', () => {
     assert.deepEqual(LABELS.auth, { pin: 'PIN', none: 'Без PIN', offline: 'Офлайн, PIN не перевірено', unverified: 'Не підтверджено',
-      unknown: 'Немає в списку персоналу' });
+      unknown: 'Немає в списку персоналу', sensor: 'Датчик' });
     assert.deepEqual(LABELS.staff_source, { ref: 'Довідник', manual: 'Вручну' });
     for (const t of ['events', 'checks', 'works', 'readings']) {
       const byKey = Object.fromEntries(SCHEMA[t].cols.map((c) => [c.k, c]));
@@ -4716,8 +4716,8 @@ describe('v1.2: огляд і щоденний звіт — підтвердже
   test('dashboard: stats[лінія].auth — записи за рівнями; auth_weak — останні «слабкі» записи', () => {
     const f = mixedDay();
     const d = f.ok(f.call('dashboard', { days: 3 }));
-    assert.deepEqual(d.stats.L1.auth, { pin: 4, none: 2, offline: 2, unverified: 2, unknown: 1 });
-    assert.deepEqual(d.stats.L2.auth, { pin: 0, none: 1, offline: 0, unverified: 0, unknown: 1 });
+    assert.deepEqual(d.stats.L1.auth, { pin: 4, none: 2, offline: 2, unverified: 2, unknown: 1, sensor: 0 });
+    assert.deepEqual(d.stats.L2.auth, { pin: 0, none: 1, offline: 0, unverified: 0, unknown: 1, sensor: 0 });
     assert.deepEqual(d.auth_weak.map((x) => [x.line_id, x.kind, x.id, x.operator, x.staff_id, x.auth]), [
       ['L2', 'events', 'e13', 'Невідомий', 'NOPE', 'unknown'],
       ['L1', 'events', 'e11', 'Хтось <i>чужий</i>', '', 'unknown'],
@@ -4734,12 +4734,12 @@ describe('v1.2: огляд і щоденний звіт — підтвердже
     f.store.insert('events', [{ id: 'old1', ts: new Date('2026-09-15T06:30:00Z'), line_id: 'L1', state: 'Простій', operator: 'Давній запис' }]);
     f.ok(f.admin('remove', { table: 'lines', id: 'L2' }));
     const d2 = f.ok(f.call('dashboard', { days: 3 }));
-    assert.deepEqual(d2.stats.L1.auth, { pin: 4, none: 2, offline: 2, unverified: 1, unknown: 1 });
+    assert.deepEqual(d2.stats.L1.auth, { pin: 4, none: 2, offline: 2, unverified: 1, unknown: 1, sensor: 0 });
     assert.equal(d2.stats.L2, undefined);
     assert.deepEqual(d2.auth_weak.map((x) => x.id), ['e11', 'w10', 'c8', 'e7']);
     // період у минулому — записів цього дня там немає; не більше 30 записів, найновіші — першими
     const past = f.ok(f.call('dashboard', { from: '2026-09-10', to: '2026-09-14' }));
-    assert.deepEqual(past.stats.L1.auth, { pin: 0, none: 0, offline: 0, unverified: 0, unknown: 0 });
+    assert.deepEqual(past.stats.L1.auth, { pin: 0, none: 0, offline: 0, unverified: 0, unknown: 0, sensor: 0 });
     assert.deepEqual(past.auth_weak, []);
     for (let i = 0; i < 35; i++) f.rec('event', { operator: 'Потік ' + i });
     f.setNow('2026-09-15T08:00:00Z');
@@ -4753,7 +4753,7 @@ describe('v1.2: огляд і щоденний звіт — підтвердже
     const f = mixedDay();
     f.setting({ require_start_checklist: false, require_end_checklist: false, manager_emails: 'boss@example.com' });
     const d = f.app.buildDigest();
-    assert.deepEqual(d.counts.auth, { pin: 4, none: 3, offline: 2, unverified: 2, unknown: 2 });
+    assert.deepEqual(d.counts.auth, { pin: 4, none: 3, offline: 2, unverified: 2, unknown: 2, sensor: 0 });
     assert.equal(d.counts.auth_weak, 6);
     assert.equal(d.counts.staff_stale, false);
     assert.equal(d.has_content, true);
@@ -4777,7 +4777,7 @@ describe('v1.2: огляд і щоденний звіт — підтвердже
     g.ok(g.call('event', { id: 'b', line_id: 'L1', state: 'off', staff_id: 'S2', op_token: t2, ref_id: 'x' }));
     let q = g.app.buildDigest();
     assert.deepEqual([q.has_content, q.counts.auth_weak, q.html.includes('Підтвердження особи')], [false, 0, false]);
-    assert.deepEqual(q.counts.auth, { pin: 1, none: 1, offline: 0, unverified: 0, unknown: 0 });
+    assert.deepEqual(q.counts.auth, { pin: 1, none: 1, offline: 0, unverified: 0, unknown: 0, sensor: 0 });
     // лише офлайн-записи: розділ є (керівник бачить), але сам лист через них не надсилається
     g.ok(g.call('event', { id: 'c', line_id: 'L1', state: 'run', staff_id: 'S1', auth_hint: 'offline' }));
     g.ok(g.call('event', { id: 'd', line_id: 'L1', state: 'off', staff_id: 'S1', auth_hint: 'offline', ref_id: 'x' }));
