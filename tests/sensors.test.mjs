@@ -109,6 +109,11 @@ describe('датчики: схема, налаштування, дії', () => {
     assert.equal(DEFAULT_SETTINGS.sensor_start_count, 3);
     assert.equal(DEFAULT_SETTINGS.sensor_offline_min, 12);
     assert.equal(DEFAULT_SETTINGS.sensor_block_sec, 30);
+    assert.equal(DEFAULT_SETTINGS.sensor_tail_sec, 90);
+    assert.equal(DEFAULT_SETTINGS.sensor_resume_sec, 20);
+    assert.equal(DEFAULT_SETTINGS.sensor_confirm_sec, 180);
+    const ig = SCHEMA.sensors.cols.find((c) => c.k === 'ignored');
+    assert.equal(ig && ig.service, true, '«Не враховано імпульсів» — службовий стовпець');
   });
 });
 
@@ -176,6 +181,7 @@ describe('датчики: ключ контролера', () => {
 describe('датчики: лічильники', () => {
   test('перші дані — лише початок відліку; далі — приріст; повтор і запізніле повідомлення не враховуються двічі', () => {
     const f = plant();
+    f.ev('run');                                            // лінія працює: імпульси одразу йдуть у випуск
     f.ctl.pulse(1, 500, 300);
     const r0 = f.ok(f.ctl.post());
     assert.equal(r0.dev, 'A5');
@@ -307,14 +313,16 @@ describe('датчики: стан лінії', () => {
   test('«Простій» → пішли імпульси → «Працює» з часом першого імпульсу; одного-двох імпульсів замало', () => {
     const f = running();
     f.tick(60); f.ev('stop', { reason: 'Перерва', operator: 'Олена' });
-    f.tick(90); f.ctl.pulse(1, 2, 5);
+    f.tick(150); f.ctl.pulse(1, 2, 5);
     assert.equal(f.ok(f.ctl.post()).events, 0);
     assert.equal(f.sensor().pend, 2);
     assert.equal(f.ok(f.call('bootstrap')).sensors.L1.pending, true);
-    // потік не підтвердився: тиша довше порога — відлік скидається
+    assert.equal(f.sensor().h_pulses || 0, 0, 'непідтверджені імпульси у випуск не йдуть');
+    // потік не підтвердився: тиша довше порога — відлік скидається, імпульси лишаються «не врахованими»
     f.tick(60); f.ok(f.ctl.post());
     f.tick(60); f.ok(f.ctl.post());
     assert.equal(f.sensor().pend, 0);
+    assert.equal(f.sensor().ignored, 2); assert.equal(f.sensor().total, 2); assert.equal(f.sensor().h_pulses || 0, 0);
     assert.equal(f.line().cur_state, 'stop');
     // справжній запуск
     f.tick(600); f.ctl.pulse(1, 3, 20);
@@ -325,7 +333,38 @@ describe('датчики: стан лінії', () => {
     assert.equal(run.prev_state, 'stop'); assert.equal(run.flag, '', 'це не запуск зміни — чек-лист не потрібен');
     assert.equal(run.starts, 1);
     assert.equal(f.sensor().pend, 0);
+    assert.equal(f.sensor().h_pulses, 3, 'імпульси, що підтвердили запуск, — у випуску');
     assert.equal(f.line().cur_state, 'run');
+  });
+
+  test('після простою мало кількох імпульсів — потік має тривати (sensor_resume_sec): вироби, які хтось пересунув рукою, лінію не запускають', () => {
+    const f = running();
+    f.tick(60); f.ctl.pulse(1, 30, 50);
+    f.ok(f.ctl.post());
+    f.tick(130);
+    assert.equal(f.ok(f.ctl.post()).events, 1);              // простій від датчика
+    // оператор звільнив затор і пересунув повз датчик 4 пляшки за 6 секунд
+    f.tick(200); f.ctl.pulse(1, 4, 6);
+    assert.equal(f.ok(f.ctl.post()).events, 0);
+    assert.equal(f.sensor().pend, 4);
+    f.tick(60); f.ok(f.ctl.post());
+    f.tick(60); f.ok(f.ctl.post());
+    assert.equal(f.line().cur_state, 'stop'); assert.equal(f.sensor().pend, 0); assert.equal(f.sensor().ignored, 4);
+    assert.equal(f.events().length, 2, 'простій не розірвано коротким «запуском»');
+    // справжнє відновлення: потік триває
+    f.tick(60); f.ctl.pulse(1, 2, 4);
+    const first = f.t - 4000;
+    assert.equal(f.ok(f.ctl.post()).events, 0, 'перші секунди потоку');
+    f.tick(30); f.ctl.pulse(1, 15, 28);
+    assert.equal(f.ok(f.ctl.post()).events, 1);
+    assert.equal(iso(f.events().at(-1).ts), iso(first), '«Працює» — з першого виробу, а не з моменту підтвердження');
+    assert.equal(f.sensor().h_pulses, 30 + 17);
+    // поріг можна змінити в налаштуваннях: 0 — досить самої кількості імпульсів
+    const g = running();
+    g.ok(g.admin('settings_save', { values: { sensor_resume_sec: 0 } }));
+    g.tick(130); g.ok(g.ctl.post());
+    g.tick(100); g.ctl.pulse(1, 3, 2);
+    assert.equal(g.ok(g.ctl.post()).events, 1);
   });
 
   test('власний поріг датчика (stop_sec / start_count) і загальні налаштування', () => {
@@ -344,7 +383,7 @@ describe('датчики: стан лінії', () => {
     assert.equal(g.ok(g.ctl.post()).events, 1);
   });
 
-  test('з «Не працює»: лише стабільний потік (≥ 10 імпульсів і ≥ 60 с) → «Працює» з позначкою «Запуск без чек-листа»', () => {
+  test('з «Не працює»: лише тривалий потік (≥ 10 імпульсів і ≥ 180 с) → «Працює» з позначкою «Запуск без чек-листа»', () => {
     const f = plant();
     f.ok(f.ctl.post());
     assert.equal(f.line().cur_state, 'off');
@@ -352,31 +391,67 @@ describe('датчики: стан лінії', () => {
     const first = f.t - 30000;
     assert.equal(f.ok(f.ctl.post()).events, 0, '12 імпульсів, але лише 30 с потоку');
     assert.equal(f.sensor().pend, 12);
-    f.tick(45); f.ctl.pulse(1, 9, 40);
+    f.tick(60); f.ctl.pulse(1, 20, 55);
+    assert.equal(f.ok(f.ctl.post()).events, 0, '90 с потоку');
+    f.tick(60); f.ctl.pulse(1, 20, 55);
+    assert.equal(f.ok(f.ctl.post()).events, 0, '150 с потоку');
+    assert.equal(f.sensor().h_pulses || 0, 0, 'до підтвердження запуску у випуск нічого не йде');
+    f.tick(60); f.ctl.pulse(1, 20, 55);
     assert.equal(f.ok(f.ctl.post()).events, 1);
     const run = f.events()[0];
     assert.equal(run.state, 'run'); assert.equal(run.auth, 'sensor'); assert.equal(iso(run.ts), iso(first));
     assert.equal(run.prev_state, 'off'); assert.equal(run.flag, 'no_checklist'); assert.equal(run.starts, 1);
     assert.equal(run.operator, '');
+    assert.equal(f.sensor().h_pulses, 72, 'після підтвердження — усі вироби від першого');
+    assert.equal(f.sensor().ignored || 0, 0);
     const st = f.ok(f.call('bootstrap')).status.L1;
     assert.equal(st.state, 'run'); assert.equal(st.start_uncovered, true);
+    // поріг — у налаштуваннях
+    const g = plant();
+    g.ok(g.admin('settings_save', { values: { sensor_confirm_sec: 60 } }));
+    g.ok(g.ctl.post());
+    g.tick(60); g.ctl.pulse(1, 12, 30);
+    assert.equal(g.ok(g.ctl.post()).events, 0);
+    g.tick(45); g.ctl.pulse(1, 9, 40);
+    assert.equal(g.ok(g.ctl.post()).events, 1);
   });
 
-  test('з «Налаштування»: пробні вироби лінію не запускають; стабільний потік — запускає', () => {
+  test('з «Налаштування»: пробні вироби лінію не запускають і у випуск не йдуть; тривалий потік — запускає', () => {
     const f = plant();
     f.ev('setup');
     f.ok(f.ctl.post());
-    f.tick(60); f.ctl.pulse(1, 6, 20);
+    f.tick(200); f.ctl.pulse(1, 6, 20);
     assert.equal(f.ok(f.ctl.post()).events, 0);
+    assert.equal(f.sensor().pend, 6);
     f.tick(60); f.ok(f.ctl.post());
     f.tick(60); f.ok(f.ctl.post());
     assert.equal(f.sensor().pend, 0, 'пробні вироби забуто після тиші');
+    assert.equal(f.sensor().ignored, 6); assert.equal(f.sensor().h_pulses || 0, 0); assert.equal(f.sensor().day_qty || 0, 0);
     assert.equal(f.line().cur_state, 'setup');
-    f.tick(60); f.ctl.pulse(1, 8, 50);
-    assert.equal(f.ok(f.ctl.post()).events, 0);
+    for (let i = 0; i < 3; i++) {
+      f.tick(60); f.ctl.pulse(1, 8, 50);
+      assert.equal(f.ok(f.ctl.post()).events, 0, 'потік ще не 180 с');
+    }
     f.tick(60); f.ctl.pulse(1, 8, 50);
     assert.equal(f.ok(f.ctl.post()).events, 1);
     assert.equal(f.line().cur_state, 'run');
+    assert.equal(f.sensor().h_pulses, 32);
+  });
+
+  test('миття: шланг і руки перед датчиком — ні запуску, ні випуску', () => {
+    const f = running();
+    f.tick(60); f.ctl.pulse(1, 40, 55);
+    f.ok(f.ctl.post());
+    f.tick(10); f.ev('clean', { operator: 'Олена' });
+    for (let i = 0; i < 6; i++) {                               // 6 хвилин миття: щохвилини кілька перекриттів променя, з паузами
+      f.tick(150); f.ctl.pulse(1, 7, 40);
+      assert.equal(f.ok(f.ctl.post()).events, 0);
+      f.tick(130); f.ok(f.ctl.post());
+    }
+    assert.equal(f.line().cur_state, 'clean');
+    assert.equal(f.events().length, 2);
+    assert.equal(f.sensor().h_pulses + (f.rows('output').reduce((a, r) => a + r.pulses, 0)), 40, 'у випуску — лише справжня продукція');
+    assert.equal(f.sensor().ignored, 42); assert.equal(f.sensor().total, 82);
   });
 
   test('імпульси, що сталися до ручного «Простою», запуску не підтверджують; після нього — підтверджують', () => {
@@ -388,7 +463,8 @@ describe('датчики: стан лінії', () => {
     assert.equal(f.sensor().pend, 0);
     assert.equal(f.sensor().total, 10, 'у випуск імпульси потрапили');
     assert.equal(f.line().cur_state, 'stop');
-    f.tick(60); f.ctl.pulse(1, 4, 10);
+    assert.equal(f.sensor().h_pulses, 10);
+    f.tick(120); f.ctl.pulse(1, 4, 25);
     assert.equal(f.ok(f.ctl.post()).events, 1);
     assert.equal(f.line().cur_state, 'run');
   });
@@ -396,20 +472,21 @@ describe('датчики: стан лінії', () => {
   test('стан змінили вручну, поки потік ще не підтверджено, — відлік потоку починається заново', () => {
     const f = running();
     f.tick(10); f.ev('stop', { reason: 'Перерва' });
-    f.tick(90); f.ctl.pulse(1, 2, 5);
+    f.tick(100); f.ctl.pulse(1, 2, 5);
     f.ok(f.ctl.post());
     assert.equal(f.sensor().pend, 2);
     f.tick(10); f.ev('setup');
     f.tick(20);
     f.ok(f.ctl.post());
     assert.equal(f.sensor().pend, 0, 'імпульси до «Налаштування» не рахуються');
-    f.tick(60); f.ctl.pulse(1, 2, 5);
+    assert.equal(f.sensor().ignored, 2);
+    f.tick(100); f.ctl.pulse(1, 2, 5);
     f.ok(f.ctl.post());
     assert.equal(f.sensor().pend, 2);
     assert.equal(f.line().cur_state, 'setup');
   });
 
-  test('людина натиснула «Простій», а з транспортера ще сходять вироби: «хвіст» у першу хвилину лінію не запускає', () => {
+  test('людина натиснула «Простій», а з транспортера ще сходять вироби: «хвіст» (sensor_tail_sec) лінію не запускає, але у випуск іде', () => {
     const f = running();
     f.tick(60); f.ctl.pulse(1, 40, 55);
     f.ok(f.ctl.post());
@@ -418,7 +495,8 @@ describe('датчики: стан лінії', () => {
     f.tick(55); f.ctl.pulse(1, 9, 50, 12);             // 9 виробів: з 5-ї по 43-тю секунду після натискання
     assert.equal(f.ok(f.ctl.post()).events, 0);
     assert.equal(f.sensor().pend, 0);
-    assert.equal(f.sensor().total, 49, 'у випуск вони потрапили');
+    assert.equal(f.sensor().total, 49); assert.equal(f.sensor().h_pulses, 49, 'у випуск вони потрапили');
+    assert.equal(f.sensor().ignored || 0, 0);
     f.tick(300);
     assert.equal(f.ok(f.ctl.post()).events, 0);
     const l = f.line();
@@ -430,19 +508,97 @@ describe('датчики: стан лінії', () => {
     assert.equal(f.line().cur_state, 'run');
   });
 
-  test('лінія відновилася менш ніж за хвилину після ручного «Простою» — запуск фіксується з наступним повідомленням', () => {
+  test('лінія відновилася невдовзі після ручного «Простою» — запуск фіксується, щойно потік триває довше «хвоста»', () => {
     const f = running();
     f.tick(60); f.ctl.pulse(1, 40, 55);
     f.ok(f.ctl.post());
     f.tick(5); f.ev('stop', { reason: 'Перерва' });
     const pressed = f.t;
     f.tick(50); f.ctl.pulse(1, 8, 20);                 // пішла знову через 30 с
-    assert.equal(f.ok(f.ctl.post()).events, 0, 'перша хвилина після натискання — ще не доказ');
+    assert.equal(f.ok(f.ctl.post()).events, 0, 'перші півтори хвилини після натискання — ще не доказ');
     f.tick(60); f.ctl.pulse(1, 30, 58);
     assert.equal(f.ok(f.ctl.post()).events, 1);
     const run = f.events().at(-1);
     assert.equal(run.state, 'run');
     assert.ok(run.ts.getTime() > pressed && run.ts.getTime() <= pressed + 60e3, 'початок роботи — у межах хвилини після натискання');
+    assert.equal(f.sensor().h_pulses, 78, 'усі вироби — у випуску');
+  });
+
+  test('«хвіст» буває лише після ручної зміни стану: після простою, який зафіксував сам датчик, вироби рахуються одразу', () => {
+    const f = running();
+    f.ok(f.admin('settings_save', { values: { sensor_tail_sec: 600 } }));
+    f.tick(60); f.ctl.pulse(1, 30, 50);
+    f.ok(f.ctl.post());
+    f.tick(130);
+    assert.equal(f.ok(f.ctl.post()).events, 1);              // простій від датчика (почався 130 с тому)
+    f.tick(40); f.ctl.pulse(1, 6, 30);
+    assert.equal(f.ok(f.ctl.post()).events, 1, 'після простою датчика «хвоста» немає');
+    assert.equal(f.line().cur_state, 'run');
+    // а після ручного «Простою» з тим самим налаштуванням 600 с — вироби через 5 хв ще «хвіст»
+    f.tick(30); f.ctl.pulse(1, 10, 20); f.ok(f.ctl.post());
+    f.tick(5); f.ev('stop', { reason: 'Перерва' });
+    f.tick(300); f.ctl.pulse(1, 8, 40);
+    assert.equal(f.ok(f.ctl.post()).events, 0);
+    assert.equal(f.sensor().pend, 0); assert.equal(f.line().cur_state, 'stop');
+    assert.equal(f.sensor().h_pulses, 30 + 6 + 10 + 8);
+  });
+
+  test('людина натиснула «Працює», поки датчик ще чекав підтвердження: вироби перед натисканням — теж у випуску', () => {
+    const f = running();
+    f.tick(60); f.ctl.pulse(1, 30, 50);
+    f.ok(f.ctl.post());
+    f.tick(130); f.ok(f.ctl.post());                          // простій від датчика
+    f.tick(100); f.ctl.pulse(1, 2, 5);
+    assert.equal(f.ok(f.ctl.post()).events, 0);
+    assert.equal(f.sensor().pend, 2); assert.equal(f.sensor().h_pulses, 30);
+    f.tick(5); f.ev('run', { operator: 'Олена' });
+    f.tick(55); f.ctl.pulse(1, 35, 50);
+    assert.equal(f.ok(f.ctl.post()).events, 0);
+    assert.equal(f.sensor().pend, 0); assert.equal(f.sensor().h_pulses, 67); assert.equal(f.sensor().ignored || 0, 0);
+  });
+
+  test('датчик зупинив лінію, а людина невдовзі ставить «Ремонт» / «Миття» / завершує зміну — причина простою береться з цього стану', () => {
+    const stopped = () => {
+      const f = running();
+      f.tick(60); f.ctl.pulse(1, 30, 50);
+      f.ok(f.ctl.post());
+      f.tick(130);
+      assert.equal(f.ok(f.ctl.post()).events, 1);
+      assert.equal(f.ok(f.call('bootstrap')).status.L1.need_reason, true);
+      return f;
+    };
+    let f = stopped();
+    f.tick(300); f.ev('repair', { reason: 'Не подаються кришки', operator: 'Олена' });
+    let evs = f.events();
+    assert.deepEqual(evs.map((e) => e.state), ['run', 'stop', 'repair']);
+    assert.equal(evs[1].reason, 'Ремонт: Не подаються кришки'); assert.equal(evs[1].reason_by, 'Олена'); assert.equal(evs[1].reason_auth, 'unknown');
+    assert.equal(evs[1].auth, 'sensor', 'час простою — як і був, за датчиком');
+    assert.equal(evs[2].reason, 'Не подаються кришки');
+    f = stopped();
+    f.tick(120); f.ev('clean');
+    assert.equal(f.events()[1].reason, 'Миття');
+    // завершення зміни — через чек-лист завершення (подія «Не працює» успадковує підтвердження чек-листа)
+    f = stopped();
+    f.tick(600);
+    f.ok(f.call('checklist', { line_id: 'L1', occasion: 'end', operator: 'Олена', answers: [], then_event: { state: 'off' } }));
+    evs = f.events();
+    assert.deepEqual(evs.map((e) => e.state), ['run', 'stop', 'off']);
+    assert.equal(evs[1].reason, 'Завершення роботи'); assert.equal(evs[1].reason_by, 'Олена');
+    assert.equal(evs[1].reason_auth, evs[2].auth);
+    // уже вказану причину наступний стан не замінює
+    f = stopped();
+    f.ok(f.call('event_reason', { event_id: f.line().cur_event, reason: 'Перерва', operator: 'Олена' }));
+    f.tick(60); f.ev('repair', { reason: 'Поломка' });
+    assert.equal(f.events()[1].reason, 'Перерва');
+    // лінія простояла без пояснення довше 30 хв — наступний стан цього вже не пояснює: причина лишається невказаною
+    f = stopped();
+    f.tick(40 * 60); f.ev('off');
+    assert.equal(f.events()[1].reason, '');
+    // «Простій» від людини (не датчика) наступний стан не чіпає
+    const g = running();
+    g.tick(60); g.ev('stop');
+    g.tick(60); g.ev('repair', { reason: 'Поломка' });
+    assert.equal(g.events()[1].reason, '');
   });
 
   test('датчик уже зафіксував простій, а людина натискає «Простій» із причиною (планшет ще не оновився): один запис, причина — від людини', () => {
@@ -582,7 +738,7 @@ describe('датчики: випуск по годинах, мікрозупин
     // довга пауза → простій; коли продукція пішла знову, контролер «дозвітує» цю паузу як мікропаузу — її відкидаємо
     f.tick(200);
     assert.equal(f.ok(f.ctl.post()).events, 1);
-    f.tick(100); f.ctl.pulse(1, 3, 5).gap(1, 295);
+    f.tick(100); f.ctl.pulse(1, 3, 25).gap(1, 275);
     assert.equal(f.ok(f.ctl.post()).events, 1);
     s = f.sensor();
     assert.equal(s.h_gaps, 1); assert.equal(s.h_gap_s, 15);
@@ -886,9 +1042,9 @@ describe('сервер: контролер через HTTP', () => {
     assert.equal(evs[1]['Причина'], 'Перерва'); assert.equal(evs[1]['Хто вказав причину'], 'Олена');
     assert.equal(evs[1]['Причину підтверджено'], 'Немає в списку персоналу');
     P.advance(300);
-    assert.equal(P.ok(P.ingest([[49, 2, 20, 2, 444, 0]])).events, 1);
+    assert.equal(P.ok(P.ingest([[49, 2, 30, 2, 444, 0]])).events, 1);
     evs = P.rows('events');
-    assert.equal(evs[2]['Стан'], 'Працює'); assert.equal(evs[2]['Час'].getTime(), P.now() - 20000);
+    assert.equal(evs[2]['Стан'], 'Працює'); assert.equal(evs[2]['Час'].getTime(), P.now() - 30000);
     const s = P.row('sensors', 'S1');
     assert.equal(s['Усього імпульсів'], 49); assert.equal(s['Мікрозупинок за годину'], 1, 'пауза, що стала простоєм, мікрозупинкою не рахується');
     assert.equal(P.row('lines', 'L1')['Поточний стан'], 'Працює');

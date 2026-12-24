@@ -4057,7 +4057,7 @@ describe('оновлення з версії 1.1: таблиця старого 
     assert.deepEqual(r.created, [], 'усі аркуші вже були');
     const added = LinesCore.SETTINGS_META.filter((m) => !m.service && !V11_SETTINGS.includes(m.key)).map((m) => m.key);
     assert.deepEqual(added, ['staff_source', 'staff_ref_employees', 'staff_ref_positions', 'roles_use', 'roles_admin', 'roles_notify', 'pin_policy', 'operator_session_hours',
-      'sensor_stop_sec', 'sensor_start_count', 'sensor_offline_min', 'sensor_block_sec']);
+      'sensor_stop_sec', 'sensor_start_count', 'sensor_offline_min', 'sensor_block_sec', 'sensor_tail_sec', 'sensor_resume_sec', 'sensor_confirm_sec']);
     assert.equal(r.settings_added, added.length);
     assert.equal(r.roles_copied, 4);
     assert.equal(r.staff_sync, null);
@@ -4066,7 +4066,7 @@ describe('оновлення з версії 1.1: таблиця старого 
     assert.equal(P.pin, pin);
     assert.match(P.I.properties().AUTH_SECRET, /^[0-9a-f]{64}$/);
     assert.match(r.message, /Аркуш «Персонал»: роль перенесено зі стовпця «Посада» у «Роль в обліку» — рядків: 4\./);
-    assert.match(r.message, /Налаштувань додано: 12\./);
+    assert.match(r.message, /Налаштувань додано: 15\./);
     assert.match(r.message, /Підключити довідник персоналу/);
     // заголовки: старі стовпці на своїх місцях, нові — праворуч; сітка — під нову ширину
     for (const t of Object.keys(V11_HEAD)) {

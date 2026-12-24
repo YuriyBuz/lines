@@ -22,11 +22,13 @@ var LinesCore = (function () {
   /* датчики ліній (контролер → дія ingest) */
   var SENSOR_MAX_CH = 16;                // найбільший номер входу контролера
   var SENSOR_MAX_DELTA = 1000000;        // більше імпульсів за одне повідомлення — збій лічильника, не продукція
-  var SENSOR_STRONG_COUNT = 10;          // запуск не з «Простою» (з «Не працює», налаштування, ремонту, ТО, миття):
-  var SENSOR_STRONG_SEC = 60;            // … не менше стількох імпульсів і стільки секунд стабільного потоку
-  var SENSOR_GRACE_SEC = 60;             // імпульси одразу після зміни стану — «хвіст» продукції на транспортері, а не запуск
+  var SENSOR_STRONG_COUNT = 10;          // запуск не з «Простою» (з «Не працює», налаштування, ремонту, ТО, миття): не менше
+                                         // стількох імпульсів і sensor_confirm_sec безперервного потоку
+  var SENSOR_AUTOREASON_MIN = 30;        // простій датчика без причини, після якого людина за стільки хвилин поставила
+                                         // інший стан («Ремонт», «Миття», «Завершити»…), пояснюється цим станом
   var SENSOR_NOFLOW_REASON = 'Немає продукції після запуску';   // причина простою, який датчик фіксує сам (див. sensorStep)
   var SENSOR_WHO = 'Датчик';
+  var SENSOR_NEXT_REASON = { off: 'Завершення роботи', setup: 'Налаштування', repair: 'Ремонт', maint: 'ТО / ППР', clean: 'Миття' };
   var PIN_RE = /^\d{4,8}$/;
   var DEMO_SECRET = 'lines-demo-secret';   // типовий секрет (демо, тести); справжній передає хост — env.secret
 
@@ -608,7 +610,7 @@ var LinesCore = (function () {
       col('day', 'Доба', 'str', SRV), col('day_qty', 'За добу', 'num', SRV),
       col('h_ts', 'Поточна година', 'date', SRV), col('h_pulses', 'Імпульсів за годину', 'num', SRV),
       col('h_qty', 'За годину', 'num', SRV), col('h_gaps', 'Мікрозупинок за годину', 'num', SRV),
-      col('h_gap_s', 'Мікрозупинки за годину, с', 'num', SRV)] },
+      col('h_gap_s', 'Мікрозупинки за годину, с', 'num', SRV), col('ignored', 'Не враховано імпульсів', 'num', SRV)] },
     /* «Випуск»: один рядок — одна завершена година одного датчика (ts — початок години) */
     output: { sheet: 'Випуск', pk: 'id', kind: 'system', cols: [
       col('id', 'ID', 'id'), col('ts', 'Година', 'date'), col('line_id', 'ID лінії', 'id'),
@@ -678,6 +680,9 @@ var LinesCore = (function () {
     { key: 'sensor_start_count', type: 'num', def: 3, min: 1, max: 1000, int: true, note: 'Датчик лінії: скільки імпульсів після простою підтверджують, що лінія запрацювала' },
     { key: 'sensor_offline_min', type: 'num', def: 12, min: 2, max: 1440, int: true, note: 'Через скільки хвилин без звʼязку з контролером показувати «датчик не на звʼязку»' },
     { key: 'sensor_block_sec', type: 'num', def: 30, min: 5, max: 3600, int: true, note: 'Датчик перекрито довше стількох секунд — попередження про застрягання або несправність датчика' },
+    { key: 'sensor_tail_sec', type: 'num', def: 90, min: 0, max: 900, int: true, note: 'Датчик лінії: скільки секунд після ручної зміни стану вироби, що ще сходять із транспортера, не вважаються запуском' },
+    { key: 'sensor_resume_sec', type: 'num', def: 20, min: 0, max: 600, int: true, note: 'Датчик лінії: скільки секунд має тривати потік після простою, щоб це вважалося відновленням роботи' },
+    { key: 'sensor_confirm_sec', type: 'num', def: 180, min: 30, max: 1800, int: true, note: 'Датчик лінії: скільки секунд безперервного потоку підтверджують запуск із «Не працює», налаштування, ремонту, ТО чи миття' },
     { key: 'sheet_url', type: 'str', def: '', admin: true, service: true, note: 'Посилання на таблицю (заповнюється автоматично)' },
     { key: 'staff_synced_at', type: 'str', def: '', admin: true, service: true, note: 'Коли персонал востаннє оновлено з довідника (заповнюється автоматично)' },
     { key: 'staff_sync_note', type: 'str', def: '', admin: true, service: true, note: 'Підсумок останнього оновлення персоналу з довідника (заповнюється автоматично)' }
@@ -2652,6 +2657,19 @@ var LinesCore = (function () {
           }
         }
       }
+      // Лінію зупинив датчик, причини ще немає, а людина невдовзі ставить інший стан («Ремонт», «Миття», «Завершити»…):
+      // зупинка була саме через це — причину простою дописуємо за наступним станом, окремо про неї не питаємо
+      if (auth !== 'sensor' && has(SENSOR_NEXT_REASON, state) && line.cur_state === 'stop' && line.cur_event && line.cur_since &&
+          ts.getTime() >= line.cur_since.getTime() && ts.getTime() - line.cur_since.getTime() <= SENSOR_AUTOREASON_MIN * MIN) {
+        var sst = findLog('events', line.cur_event, line.cur_since);
+        if (sst && !sst.void && sst.auth === 'sensor' && sst.state === 'stop' && !sst.reason) {
+          var nr = txt(p.reason, 300);
+          var np = { id: sst.id, reason: txt(SENSOR_NEXT_REASON[state] + (nr ? ': ' + nr : ''), 300), reason_by: whoName(p),
+            reason_auth: auth === undefined ? authOf(p, ts) : auth };
+          patchRows('events', [np]);
+          assign(sst, np);
+        }
+      }
       var ev = blank('events');
       assign(ev, {
         id: id, ts: ts, line_id: line.id, state: state, reason: txt(p.reason, 300), product: txt(p.product, 200),
@@ -3190,6 +3208,11 @@ var LinesCore = (function () {
       }
       var line = s.line_id ? find('lines', s.line_id) : null;
       var pend = s.pend || 0, pendSince = s.pend_since ? s.pend_since.getTime() : null;
+      // У випуск іде лише продукція: імпульси під час «Працює», «хвіст» після ручної зміни стану й імпульси, що
+      // підтвердили запуск. Поодинокі імпульси поза роботою (пробні вироби, рука чи шланг перед датчиком під час
+      // миття) запуску не підтверджують і у випуск не потрапляють — вони лише в «Не враховано імпульсів».
+      var spans = [], dropped = 0;
+      var count = function (n, a, b) { if (n > 0) spans.push({ n: n, a: a, b: Math.max(a, b) }); };
       if (line && line.active) {
         var stopMs = (s.stop_sec > 0 ? s.stop_sec : S.sensor_stop_sec) * 1000;
         var need = s.start_count > 0 ? Math.round(s.start_count) : S.sensor_start_count;
@@ -3197,26 +3220,37 @@ var LinesCore = (function () {
         var wasRun = st === 'run', minTs = t - MAX_BACKDATE + DAY;        // давнішого часу подія не прийме (clampTs)
         if (st !== 'run') {
           // стан змінили вручну після початку потоку — відлік потоку заново
-          if (pend > 0 && (pendSince === null || pendSince < since)) { pend = 0; pendSince = null; }
-          // імпульси до початку чинного стану й одразу після нього (людина натиснула «Простій» чи «Завершити», а з
-          // транспортера ще сходить кілька виробів) запуску не підтверджують. Простій, який зафіксував сам датчик,
-          // починається з останнього імпульсу, тож для нього ця пауза вже минула
-          var graceEnd = since + Math.min(stopMs, SENSOR_GRACE_SEC * 1000);
-          if (delta > 0 && lastPulse > graceEnd) {
-            if (!pend) pendSince = Math.max(firstPulse, since, minTs);
-            pend += delta;
+          if (pend > 0 && (pendSince === null || pendSince < since)) { dropped += pend; pend = 0; pendSince = null; }
+          if (delta > 0) {
+            // «Хвіст»: людина натиснула «Простій» чи «Завершити», а з транспортера ще сходять вироби (або вони пройшли
+            // до натискання) — це залишок попередньої роботи: у випуск ідуть, запуску не підтверджують. Простій, який
+            // зафіксував сам датчик, почався з останнього виробу — хвоста в нього немає
+            var tail = lastPulse <= since;
+            if (!tail && lastPulse <= since + S.sensor_tail_sec * 1000) {
+              var cur = line.cur_event && line.cur_since ? findLog('events', line.cur_event, line.cur_since) : null;
+              tail = !(cur && cur.auth === 'sensor');
+            }
+            if (tail) count(delta, firstPulse, lastPulse);
+            else { if (!pend) pendSince = Math.max(firstPulse, since, minTs); pend += delta; }
           }
           if (pend > 0) {
-            // з «Простою» досить кількох імпульсів; з інших станів — лише стабільний потік (пробні вироби під час
-            // налаштування чи рука перед датчиком лінію не «запускають»)
-            var ok = st === 'stop' ? pend >= need
-              : pend >= Math.max(need, SENSOR_STRONG_COUNT) && lastPulse - pendSince >= SENSOR_STRONG_SEC * 1000;
+            // з «Простою» досить кількох імпульсів і короткого потоку; з інших станів — лише тривалий безперервний потік
+            // (пробні вироби під час налаштування чи після ремонту, миття біля датчика лінію не «запускають»)
+            var flow = lastPulse - pendSince;
+            var ok = st === 'stop' ? pend >= need && flow >= S.sensor_resume_sec * 1000
+              : pend >= Math.max(need, SENSOR_STRONG_COUNT) && flow >= S.sensor_confirm_sec * 1000;
             if (ok) {
               sensorEvent(line, d, s, 'run', pendSince);
+              count(pend, pendSince, lastPulse);
               events++; st = 'run'; since = pendSince; pend = 0; pendSince = null;
-            } else if (lastPulse === null || t - lastPulse >= stopMs) { pend = 0; pendSince = null; }     // потік не підтвердився
+            } else if (lastPulse === null || t - lastPulse >= stopMs) { dropped += pend; pend = 0; pendSince = null; }     // потік не підтвердився
           }
-        } else { pend = 0; pendSince = null; }
+        } else {
+          // «Працює» поставила людина, поки потік ще не був підтверджений: вироби перед цим — теж продукція
+          if (pend > 0) count(pend, pendSince === null ? floor : pendSince, s.last_pulse ? s.last_pulse.getTime() : floor);
+          pend = 0; pendSince = null;
+          count(delta, firstPulse, lastPulse);
+        }
         if (st === 'run') {
           // продукції немає довше порога: простій почався з останнього імпульсу. Якщо після «Працює» (його натиснула
           // людина) продукції не було зовсім — простій триває з того самого моменту, і причину датчик називає сам:
@@ -3227,7 +3261,12 @@ var LinesCore = (function () {
         }
         // мікрозупинка — пауза, що почалася й закінчилася в «Працює»; паузу, яка стала простоєм, двічі не рахуємо
         if (!(wasRun && st === 'run' && !events)) { dGaps = 0; dGapS = 0; }
-      } else { pend = 0; pendSince = null; dGaps = 0; dGapS = 0; }
+      } else {
+        // лінію вимкнено: стан не ведеться, лічильник просто рахує
+        pend = 0; pendSince = null; dGaps = 0; dGapS = 0;
+        count(delta, firstPulse, lastPulse);
+      }
+      if (dropped > 0) nx.ignored = (s.ignored || 0) + dropped;
       nx.pend = pend; nx.pend_since = pendSince === null ? null : new Date(pendSince);
       // година й доба випуску
       var factor = s.factor > 0 ? s.factor : 1;
@@ -3239,6 +3278,7 @@ var LinesCore = (function () {
       };
       var flushD = function () { sensorDayReading(s, day, dayQty); day = ''; dayQty = 0; };
       var put = function (h, n, g, gs) {
+        if (B.ts !== null && h < B.ts) h = B.ts;                       // запізнілий проміжок — у поточну годину, а не назад
         if (B.ts !== null && h > B.ts) flushH();
         if (B.ts === null) B.ts = h;
         B.pulses += n; B.qty = r4(B.qty + n * factor); B.gaps += g; B.gap_s += gs;
@@ -3248,7 +3288,7 @@ var LinesCore = (function () {
           day = k; dayQty = r4(dayQty + n * factor);
         }
       };
-      spreadPulses(delta, firstPulse, lastPulse).forEach(function (sh) { put(sh.h, sh.n, 0, 0); });
+      spans.forEach(function (sp) { spreadPulses(sp.n, sp.a, sp.b).forEach(function (sh) { put(sh.h, sh.n, 0, 0); }); });
       if (dGaps > 0 || dGapS > 0) put(hourOf(lastPulse === null ? t : lastPulse), 0, dGaps, dGapS);
       if (B.ts !== null && hourOf(t) > B.ts) flushH();               // година минула — у «Випуск», не чекаючи наступного імпульсу
       if (day && day < K.key(now)) flushD();                          // доба минула — показник лічильника
@@ -3594,7 +3634,8 @@ var LinesCore = (function () {
       if (t === 'sensors' && existing && (o.device_id !== existing.device_id || o.channel !== existing.channel ||
           o.line_id !== existing.line_id || o.active !== existing.active)) {
         assign(o, { seen: null, raw: null, raw_gaps: null, raw_gap_s: null, last_pulse: null, pend: null, pend_since: null,
-          blocked_s: null, rate: null, day: '', day_qty: null, h_ts: null, h_pulses: null, h_qty: null, h_gaps: null, h_gap_s: null });
+          blocked_s: null, rate: null, day: '', day_qty: null, h_ts: null, h_pulses: null, h_qty: null, h_gaps: null, h_gap_s: null,
+          ignored: null });
       }
       if (existing) {
         var patch = { id: o.id }, changed = false;

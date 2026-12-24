@@ -2606,7 +2606,9 @@
     { title: 'Звіти й сповіщення', icon: 'send', keys: ['manager_emails', 'digest_hour', 'digest_mode', 'instant_due', 'instant_checklist', 'instant_repair'] },
     { title: 'ТО і план ППР', icon: 'wrench', keys: ['warn_days', 'warn_pct', 'avg_window_days', 'plan_horizon_days'] },
     { title: 'Чек-листи й робота ліній', icon: 'checklist', keys: ['require_start_checklist', 'require_end_checklist', 'checklist_valid_hours', 'long_run_hours'] },
-    { title: 'Планшети', icon: 'tablet', keys: ['stop_reasons', 'products', 'refresh_sec'] }
+    { title: 'Планшети', icon: 'tablet', keys: ['stop_reasons', 'products', 'refresh_sec'] },
+    { id: 'sensors', title: 'Датчики ліній', icon: 'gauge', keys: ['sensor_stop_sec', 'sensor_start_count', 'sensor_resume_sec', 'sensor_tail_sec',
+      'sensor_confirm_sec', 'sensor_offline_min', 'sensor_block_sec'] }
   ];
   var SLABEL = {
     company: 'Назва підприємства', tz: 'Часовий пояс', app_url: 'Адреса застосунку', manager_emails: 'Email керівництва', digest_hour: 'Година щоденного звіту',
@@ -2616,7 +2618,10 @@
     long_run_hours: 'Попереджати про роботу без завершення після', stop_reasons: 'Причини простою', products: 'Продукти / формати', refresh_sec: 'Оновлення даних на планшетах',
     staff_source: 'Довідник персоналу', staff_ref_employees: 'Аркуш працівників', staff_ref_positions: 'Аркуш посад',
     roles_use: 'Хто працює на лініях', roles_admin: 'Хто має доступ до «Керівництва»', roles_notify: 'Хто отримує листи',
-    pin_policy: 'PIN на планшеті', operator_session_hours: 'Вхід на планшеті діє'
+    pin_policy: 'PIN на планшеті', operator_session_hours: 'Вхід на планшеті діє',
+    sensor_stop_sec: 'Простій, якщо продукції немає', sensor_start_count: 'Відновлення після простою: не менше',
+    sensor_resume_sec: 'Відновлення після простою: потік триває', sensor_tail_sec: '«Хвіст» після ручної зміни стану',
+    sensor_confirm_sec: 'Запуск без кнопки: потік триває', sensor_offline_min: 'Датчик «не на зв’язку» через', sensor_block_sec: 'Промінь перекрито довше'
   };
   /* списки ролей (тип tokens): ролі з довідника або ID посад через пробіл; «-» — нікому */
   var ROLES_HINT = {
@@ -2626,7 +2631,8 @@
   };
   var TOKEN_RE = /^[a-z0-9][a-z0-9_\-]*(\.[a-z0-9_\-]+)?$/;
   function isDash(v) { return /^[\-–—]+$/.test(String(v || '').trim()); }
-  var SUNIT = { digest_hour: 'год', warn_days: 'дн.', warn_pct: '%', avg_window_days: 'дн.', plan_horizon_days: 'дн.', checklist_valid_hours: 'год', long_run_hours: 'год', refresh_sec: 'с', operator_session_hours: 'год' };
+  var SUNIT = { digest_hour: 'год', warn_days: 'дн.', warn_pct: '%', avg_window_days: 'дн.', plan_horizon_days: 'дн.', checklist_valid_hours: 'год', long_run_hours: 'год', refresh_sec: 'с', operator_session_hours: 'год',
+    sensor_stop_sec: 'с', sensor_start_count: 'виробів', sensor_resume_sec: 'с', sensor_tail_sec: 'с', sensor_confirm_sec: 'с', sensor_offline_min: 'хв', sensor_block_sec: 'с' };
   var TZS = ['Europe/Kyiv', 'Europe/Warsaw', 'Europe/Bucharest', 'Europe/Berlin', 'Europe/London', 'UTC'];
   function settingField(m, val) {
     var name = 's_' + m.key, lab = SLABEL[m.key] || m.key, hint = m.note || '';
@@ -2708,7 +2714,9 @@
       var rest = META.filter(function (m) { return !used[m.key]; });
       if (rest.length) groups.push({ title: 'Інше', icon: 'sliders', metas: rest });
       return '<div class="m-set" data-track-dirty>' + groups.map(function (g) {
-        return card(g.title, (g.id === 'staff' ? staffIntro() : '') + '<div class="form-grid">' + g.metas.map(function (m) {
+        var intro = g.id === 'staff' ? staffIntro() : g.id === 'sensors' ? '<p class="dim small m-note">Діють для ліній, на виході яких стоїть датчик-лічильник ' +
+          '(«Обладнання → Датчики ліній і контролери»). Поріг простою й кількість виробів можна задати й окремо для кожного датчика.</p>' : '';
+        return card(g.title, intro + '<div class="form-grid">' + g.metas.map(function (m) {
           var val = has(S, m.key) ? S[m.key] : m.def;
           return m.key === 'staff_source' ? sourceField(m, val) : settingField(m, val);
         }).join('') + '</div>', { icon: g.icon, cls: g.id ? 'm-set-' + g.id : '' });
