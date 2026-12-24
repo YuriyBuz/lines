@@ -100,7 +100,7 @@
 /* ---------- записи (сьогодні, історія) ---------- */
 .op-recs{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:var(--r-lg);background:var(--panel);overflow:hidden}
 .op-rec{
-  display:flex;align-items:center;gap:12px;width:100%;min-height:58px;padding:8px 14px;
+  display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;width:100%;min-height:58px;padding:8px 14px;
   border:0;border-bottom:1px solid var(--line-soft);background:transparent;color:var(--ink);text-align:left;font-size:16px;
 }
 .op-rec:last-child{border-bottom:0}
@@ -109,10 +109,12 @@ button.op-rec:hover{background:var(--hover)}
 .op-rec-time{flex:0 0 48px;font-family:var(--f-mono);font-size:14.5px;color:var(--muted)}
 .op-rec-ic{flex:0 0 36px;height:36px;border-radius:50%;display:grid;place-items:center;background:var(--panel-3);color:var(--muted)}
 .k-event .op-rec-ic{background:var(--st,var(--panel-3));color:var(--st-ink)}
-.op-rec-main{flex:1;min-width:0;display:flex;flex-direction:column;line-height:1.3}
+/* позначки й тривалість, яким бракує місця поруч із назвою (вузька картка планшета), переходять у другий рядок,
+   а не стискають назву до стовпчика в кілька літер */
+.op-rec-main{flex:1 1 170px;min-width:0;display:flex;flex-direction:column;line-height:1.3}
 .op-rec-main b{font-weight:600;overflow-wrap:anywhere}
 .op-rec-main small{font-size:14px;color:var(--muted);overflow-wrap:anywhere}
-.op-rec-end{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px 8px;flex:0 1 auto}
+.op-rec-end{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px 8px;flex:0 1 auto;margin-left:auto}
 .op-rec-dur{font-family:var(--f-display);font-size:14.5px;font-weight:500;color:var(--dim);white-space:nowrap;font-variant-numeric:tabular-nums}
 .op-rec.op-void .op-rec-main{opacity:.6;text-decoration:line-through}
 .op-rec.is-pending{background:var(--info-soft)}

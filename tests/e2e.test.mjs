@@ -2139,6 +2139,10 @@ if (skip) {
       assert.equal(st.need_reason, true); assert.equal(st.auth, 'sensor');
       assert.ok(Math.abs(new Date(st.since).getTime() - lastPulse) < 5000, 'простій почався з останнього виробу, а не з моменту виявлення');
       assert.deepEqual(await H.horizontalOverflow(page), { over: 0, wide: [] });
+      // у «Сьогодні» рядок цього простою має три позначки — назву вони не стискають (вузька картка планшета)
+      await page.waitForSelector('.op-today .op-rec.need-reason');
+      const recMain = await page.evaluate(() => Math.round(document.querySelector('.op-today .op-rec.need-reason .op-rec-main').getBoundingClientRect().width));
+      assert.ok(recMain >= 150, 'назва запису «Простій» не стиснута позначками: ' + recMain + ' px');
       await page.click('[data-act="stop-reason"]');
       await page.waitForSelector('.op-reasons');
       assert.match(await page.textContent('.op-dlg-intro'), /Чому зупинилася Лінія фасування №1/);

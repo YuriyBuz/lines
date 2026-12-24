@@ -401,8 +401,13 @@ var Operator = (function () {
     bindRecords(host);
 
     var c = cached(l.id, 2);
-    if (!c || Date.now() - c.at > 60000) {
-      loadLine(l.id, 2, 60000).then(function () {
+    // Стан лінії змінився не з цього планшета (датчик, інший пристрій): у завантаженій історії нинішньої події ще
+    // немає — «Сьогодні» оновлюємо одразу, не чекаючи хвилини. Один раз на подію: без звʼязку далі діє звичайний цикл
+    var missing = !!(c && s.event_id && c.askedFor !== s.event_id &&
+      !(c.data.events || []).some(function (e) { return e.id === s.event_id; }));
+    if (missing) c.askedFor = s.event_id;
+    if (!c || missing || Date.now() - c.at > 60000) {
+      loadLine(l.id, 2, missing ? 0 : 60000).then(function () {
         if (!ctx.alive()) return;
         var body = host.querySelector('#opTodayBody');
         if (body) body.innerHTML = todayBody(l);
