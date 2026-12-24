@@ -6,6 +6,7 @@
     "test": "node --test tests/core.test.mjs tests/server.test.mjs tests/sensors.test.mjs",
     "test:core": "node --test tests/core.test.mjs",
     "test:e2e": "node --test tests/e2e.test.mjs",
+    "test:firmware": "sh firmware/test/run.sh",
     "test:all": "npm test && npm run test:e2e",
     "dev": "node tools/dev-server.mjs --seed"
   }

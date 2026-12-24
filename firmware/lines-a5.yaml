@@ -1,0 +1,433 @@
+# Лінії — прошивка контролера датчиків ліній (ESPHome).
+# Плата: Waveshare ESP32-S3-ETH-8DI-8RO (модуль ESP32-S3-WROOM-1U-N16R8), зв'язок — Wi-Fi із зовнішньою антеною.
+# Контролер рахує вироби на 8 дискретних входах і надсилає лічильники у веб-застосунок Apps Script.
+# Протокол — ../docs/sensors.md (розділи 2–4). Збирання, прошивання й перевірка — README.md поруч.
+#
+# ЧЕРНЕТКА. Файл проходить перевірку `esphome config` (ESPHome 2026.12.2), але під плату ще не збирався
+# і на справжній платі не запускався. Найперше на стенді перевірте схему підключення датчиків і полярність
+# входів — див. README.md.
+#
+# Чого тут немає навмисно:
+#   • Ethernet (W5500), реле (PCA9554), RS485, зумер, RGB-світлодіод, годинник RTC — не використовуються;
+#   • PSRAM — оперативної пам'яті модуля вистачає з запасом (сенсор «Вільна пам'ять» це покаже);
+#   • api: (Home Assistant) — не потрібен, а без клієнта він перезавантажував би контролер кожні 15 хв;
+#   • адреси застосунку і ключа контролера — їх уводять на веб-сторінці контролера, у прошивку й у репозиторій
+#     вони не потрапляють.
+
+substitutions:
+  device_id: "A5"              # ID контролера — точно як в аркуші «Контролери» застосунку
+  device_name: "lines-a5"      # ім'я в мережі (http://lines-a5.local) і назва резервної точки доступу
+  friendly_name: "Лінії · контролер A5"
+  fw_name: "lines-8di"         # разом із версією йде на сервер у полі fw (до 40 символів)
+  fw_version: "0.1.0"
+
+  # ── Налаштування входів: у кожному списку рівно 8 значень, зліва направо DI1 … DI8 ──────────────────
+  # Ніжки ESP32-S3, до яких плата підводить входи DI1…DI8 (з опису плати на devices.esphome.io).
+  di_pins: "4, 5, 6, 7, 8, 9, 10, 11"
+
+  # Коли перед датчиком виріб? true — коли вхід АКТИВНИЙ (через DI тече струм), false — коли НЕактивний.
+  # Датчики Autonics BJ3M-PDT-P (PNP) у режимі Light ON: промінь повертається від відбивача → вихід увімкнено
+  # → вхід активний; виріб перекрив промінь → вхід неактивний. Тому типово false. За такої логіки обірваний
+  # дріт чи несправний датчик виглядає як «промінь постійно перекрито» — сервер це бачить у полі blk.
+  # УВАГА: підключення PNP-датчиків до входів саме цієї плати НА ЗАЛІЗІ ЩЕ НЕ ПЕРЕВІРЕНО. Якщо на стенді
+  # сенсор «промінь перекрито» показує навпаки — змініть значення для цього входу на true.
+  object_when_active: "false, false, false, false, false, false, false, false"
+
+  # Захист від брязкоту, мс: стільки новий рівень має триматися, щоб його прийняти (і для появи, і для зникнення
+  # виробу). Має бути меншим і за час, поки виріб перекриває промінь, і за просвіт між сусідніми виробами.
+  debounce_ms: "5, 5, 5, 5, 5, 5, 5, 5"
+
+  # Найменший час між двома імпульсами, мс. Прозора пляшка може перекрити промінь двічі (край — просвіт — край):
+  # другий фронт у межах цього часу виробом не вважається. 100 мс пропускає до 10 виробів за секунду.
+  min_period_ms: "100, 100, 100, 100, 100, 100, 100, 100"
+
+  # Поріг мікропаузи, с: проміжок між сусідніми імпульсами, не коротший за нього, — мікропауза. Сервер у
+  # кожній відповіді надсилає свій поріг для входу («Мікрозупинка від, с» в аркуші «Датчики»); це значення діє,
+  # доки сервер не відповів або відповів 0. Має збігатися з типовим на сервері (10).
+  microgap_s: "10, 10, 10, 10, 10, 10, 10, 10"
+
+  # Позачергове повідомлення, коли після тиші понад 2 хв знову пішли імпульси, — через стільки секунд після
+  # ПЕРШОГО з них (одне число для всіх входів, 0–600). Сервер записує «Працює», лише коли потік триває не менше
+  # sensor_resume_sec (типово 20 с): тут — це значення плюс найбільший звичайний проміжок між виробами і кілька
+  # секунд запасу. Змінили те налаштування в застосунку — змініть і це, інакше планшет дізнаватиметься про
+  # запуск лінії аж із чергового повідомлення (до хвилини).
+  wake_delay_s: "30"
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  comment: "Лічильник виробів на 8 входів → Apps Script (docs/sensors.md)"
+  # Лямбди нижче спираються на http_request цієї версії (запит виконується частинами між проходами головного
+  # циклу, результат приходить в on_response / on_error) — зі старішим ESPHome не збирати.
+  min_version: 2026.12.0
+  includes:
+    - lines_counter.h          # підрахунок, розклад і розбір відповіді — там же пояснено, чому не binary_sensor
+  on_boot:
+    # Якомога раніше: рахувати починаємо ще до Wi-Fi й усього іншого.
+    - priority: 800
+      then:
+        - lambda: |-
+            lines::begin("${device_id}", "${fw_name}/${fw_version}",
+                         { ${di_pins} }, { ${object_when_active} }, { ${debounce_ms} },
+                         { ${min_period_ms} }, { ${microgap_s} }, ${wake_delay_s});
+    - priority: -100
+      then:
+        - lambda: |-
+            id(reset_cause).publish_state(lines::reset_reason());
+
+esp32:
+  variant: esp32s3
+  flash_size: 16MB
+  # У зразку для цієї плати — Arduino й PSRAM. Тут ESP-IDF: Arduino нам нічого не дає, а запити HTTPS на ESP32
+  # ESPHome однаково робить засобами ESP-IDF (esp_http_client).
+  framework:
+    type: esp-idf
+
+# Журнал: на веб-сторінці контролера і в USB-порту. INFO — без потоку службових рядків DEBUG. Ключ контролера
+# в журнал не потрапляє (див. start_post у lines_counter.h).
+logger:
+  level: INFO
+
+# Адресу й ключ записуємо у флеш за 5 с після введення (типово — за хвилину): якщо шафу знеструмлять одразу
+# після налаштування, уводити вдруге не доведеться. Флеш це не зношує — пишеться лише змінене.
+preferences:
+  flash_write_interval: 5s
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Типово ESPHome перезавантажує пристрій після 15 хв без Wi-Fi. Нам цього не можна: лічильники живуть в
+  # оперативній пам'яті, і кожне перезавантаження губить усе, що не встигло дійти до сервера. Без мережі
+  # контролер просто рахує далі й пробує під'єднатися знову; перше ж повідомлення донесе накопичене.
+  reboot_timeout: 0s
+  # Контролер живиться від мережі — заощаджувати на радіо немає сенсу, а зв'язок і веб-сторінка стабільніші.
+  power_save_mode: none
+  # Резервна точка доступу: з'являється, якщо за півтори хвилини не вдалося під'єднатися до Wi-Fi цеху
+  # (перше ввімкнення, змінили пароль мережі). Поки вона працює, контролер і далі пробує основну мережу.
+  ap:
+    ssid: ${device_name}
+    password: !secret ap_password
+
+# Сторінка вибору мережі Wi-Fi на резервній точці доступу (http://192.168.4.1).
+captive_portal:
+
+# Оновлення прошивки: мережею з комп'ютера (esphome run) і файлом .bin через веб-сторінку контролера.
+ota:
+  - platform: esphome
+    password: !secret ota_password
+  - platform: web_server
+
+web_server:
+  port: 80
+  version: 3
+  # Сторінка зберігається в самому контролері: з телефона на резервній точці доступу інтернету немає,
+  # і типовий варіант (скрипт з oi.esphome.io) показав би порожній екран.
+  local: true
+  auth:
+    type: digest               # на відміну від basic, пароль мережею не передається
+    username: !secret web_username
+    password: !secret web_password
+  sorting_groups:
+    - id: group_lines
+      name: "Лінії"
+      sorting_weight: 10
+    - id: group_server
+      name: "Зв'язок із застосунком"
+      sorting_weight: 20
+    - id: group_device
+      name: "Контролер"
+      sorting_weight: 30
+
+# Запит до Apps Script. Назви параметрів перевіряє `esphome config`; їхню дію (переадресація, буфери, сертифікати)
+# описано за джерелами ESPHome 2026.12.2 (components/http_request) та ESP-IDF 6.1.1 (esp_http_client.c) —
+# на платі це ще не перевірено.
+http_request:
+  # Скільки чекати кожного кроку: з'єднання, заголовків відповіді, продовження тіла. Apps Script зазвичай
+  # відповідає за 1–3 с, але під навантаженням буває повільним (до 25 с чекає власного блокування).
+  timeout: 15s
+  # …/exec відповідає 302 на script.googleusercontent.com, і лише там лежить JSON. Метод після переадресації
+  # не змінюється (GET лишається GET). Типових 3 переходів вистачило б; 5 — запас.
+  follow_redirects: true
+  redirect_limit: 5
+  # Увесь рядок запиту «GET шлях?параметри HTTP/1.1» має вміститися в буфер передавання, інакше ESP-IDF
+  # відмовляє («Out of buffer»). Наш запит — до 1000 символів, адреса переадресації від Google — близько
+  # 1 кБ, а типовий буфер — лише 512 байт.
+  buffer_size_tx: 4096
+  # Для приймання розмір не критичний (довгий заголовок Location збирається частинами) — просто менше читань.
+  buffer_size_rx: 2048
+  # Сертифікат сервера перевіряється вбудованим набором кореневих сертифікатів ESP-IDF; корені Google
+  # (GTS Root R1–R4) є в типовому «скороченому» наборі. Якщо колись з'явиться помилка перевірки сертифіката —
+  # увімкніть повний набір: esp32 → framework → advanced → use_full_certificate_bundle: true.
+  verify_ssl: true
+  # watchdog_timeout не задано навмисно: ESPHome сам ставить timeout × 3 + 1 с (тут 46 с) на час з'єднання,
+  # бо пошук адреси, з'єднання і TLS-рукостискання йдуть одним викликом. Змінюєте timeout — запас зміниться сам.
+
+# ── Налаштування, які вводять на веб-сторінці контролера (зберігаються у флеші, переживають оновлення) ──
+# Назви — короткі навмисно. Сторінка передає значення в адресі запиту разом із назвою поля (кирилична літера
+# там — 6 байтів); така адреса обмежена 512 байтами, а всі заголовки запиту разом — 1024, і за входу типу digest
+# адреса повторюється ще й у заголовку Authorization. З назвою «Адреса» звичайна адреса …/exec (110–140
+# символів) уміщається із запасом; не зберігається — див. README.md, «Обмеження».
+# Назву й max_length потім не змінювати: від них залежить, де значення лежить у флеші, — після зміни адресу
+# й ключ довелося б уводити заново.
+text:
+  - platform: template
+    id: app_url
+    name: "Адреса"             # веб-застосунку Apps Script: https://…/exec
+    icon: mdi:link-variant
+    mode: text
+    max_length: 255            # найбільше, що ESPHome дозволяє зберігати; адреса …/exec — близько 130 символів
+    optimistic: true
+    restore_value: true
+    web_server:
+      sorting_group_id: group_server
+      sorting_weight: 10
+  - platform: template
+    id: device_key
+    name: "Ключ"               # ключ контролера із застосунку («Створити ключ»)
+    icon: mdi:key-variant
+    mode: password             # сторінка ключа не показує й назад не віддає
+    max_length: 128
+    optimistic: true
+    restore_value: true
+    web_server:
+      sorting_group_id: group_server
+      sorting_weight: 20
+
+button:
+  - platform: template
+    name: "Надіслати зараз"
+    icon: mdi:send
+    on_press:
+      - lambda: |-
+          lines::request_now();
+    web_server:
+      sorting_group_id: group_server
+      sorting_weight: 30
+
+text_sensor:
+  - platform: template
+    id: last_result
+    name: "Останнє надсилання"
+    icon: mdi:cloud-check-variant
+    update_interval: never     # текст виставляють лямбди нижче
+    web_server:
+      sorting_group_id: group_server
+      sorting_weight: 40
+  - platform: wifi_info
+    ip_address:
+      name: "IP-адреса"
+      web_server:
+        sorting_group_id: group_device
+        sorting_weight: 20
+  - platform: uptime
+    name: "Час роботи"
+    format:
+      days: "д"
+      hours: "год"
+      minutes: "хв"
+      seconds: "с"
+      separator: " "
+    web_server:
+      sorting_group_id: group_device
+      sorting_weight: 30
+  - platform: template
+    id: reset_cause
+    name: "Причина останнього перезапуску"
+    icon: mdi:restart-alert
+    update_interval: never
+    web_server:
+      sorting_group_id: group_device
+      sorting_weight: 40
+
+sensor:
+  # Лічильники входів. На сторінці це число з рухомою комою — після 16,7 млн воно округлюється; на сервер
+  # ідуть точні цілі з lines_counter.h. Після перезавантаження відлік починається з нуля — сервер це враховує.
+  - platform: template
+    id: di1_count
+    name: "Лінія 1 (DI1): вироби"
+    web_server: {sorting_group_id: group_lines, sorting_weight: 10}
+    <<: &count_sensor
+      unit_of_measurement: "шт"
+      accuracy_decimals: 0
+      icon: mdi:counter
+      update_interval: never   # значення виставляє щосекундна лямбда нижче, і лише коли воно змінилося
+  - platform: template
+    id: di2_count
+    name: "Лінія 2 (DI2): вироби"
+    web_server: {sorting_group_id: group_lines, sorting_weight: 20}
+    <<: *count_sensor
+  - platform: template
+    id: di3_count
+    name: "Лінія 3 (DI3): вироби"
+    web_server: {sorting_group_id: group_lines, sorting_weight: 30}
+    <<: *count_sensor
+  - platform: template
+    id: di4_count
+    name: "Лінія 4 (DI4): вироби"
+    web_server: {sorting_group_id: group_lines, sorting_weight: 40}
+    <<: *count_sensor
+  - platform: template
+    id: di5_count
+    name: "Лінія 5 (DI5): вироби"
+    web_server: {sorting_group_id: group_lines, sorting_weight: 50}
+    <<: *count_sensor
+  - platform: template
+    id: di6_count
+    name: "Лінія 6 (DI6): вироби"
+    web_server: {sorting_group_id: group_lines, sorting_weight: 60}
+    <<: *count_sensor
+  - platform: template
+    id: di7_count
+    name: "Лінія 7 (DI7): вироби"
+    web_server: {sorting_group_id: group_lines, sorting_weight: 70}
+    <<: *count_sensor
+  - platform: template
+    id: di8_count
+    name: "Резерв (DI8): вироби"
+    web_server: {sorting_group_id: group_lines, sorting_weight: 80}
+    <<: *count_sensor
+
+  - platform: template
+    name: "Від останнього OK сервера"
+    icon: mdi:timer-outline
+    unit_of_measurement: "с"
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: |-
+      return lines::ack_age_s();
+    web_server:
+      sorting_group_id: group_server
+      sorting_weight: 50
+  - platform: wifi_signal
+    name: "Сигнал Wi-Fi"
+    update_interval: 30s
+    web_server:
+      sorting_group_id: group_device
+      sorting_weight: 10
+  # Найменший залишок пам'яті від запуску: видно, скільки з'їдає з'єднання HTTPS і чи немає витоку.
+  - platform: template
+    name: "Вільна пам'ять (найменше)"
+    icon: mdi:memory
+    unit_of_measurement: "кБ"
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      return esp_get_minimum_free_heap_size() / 1024.0f;
+    web_server:
+      sorting_group_id: group_device
+      sorting_weight: 50
+
+binary_sensor:
+  # «Промінь перекрито» вмикається, коли виріб стоїть перед датчиком секунду або довше (застряг, датчик не
+  # бачить відбивача, обрив дроту). Вироби, що просто проїжджають, сторінку не смикають. Вхід без датчика за
+  # типової полярності показує «перекрито» постійно — це нормально.
+  - platform: template
+    id: di1_blocked
+    name: "Лінія 1 (DI1): промінь перекрито"
+    icon: mdi:leak-off
+    web_server: {sorting_group_id: group_lines, sorting_weight: 11}
+  - platform: template
+    id: di2_blocked
+    name: "Лінія 2 (DI2): промінь перекрито"
+    icon: mdi:leak-off
+    web_server: {sorting_group_id: group_lines, sorting_weight: 21}
+  - platform: template
+    id: di3_blocked
+    name: "Лінія 3 (DI3): промінь перекрито"
+    icon: mdi:leak-off
+    web_server: {sorting_group_id: group_lines, sorting_weight: 31}
+  - platform: template
+    id: di4_blocked
+    name: "Лінія 4 (DI4): промінь перекрито"
+    icon: mdi:leak-off
+    web_server: {sorting_group_id: group_lines, sorting_weight: 41}
+  - platform: template
+    id: di5_blocked
+    name: "Лінія 5 (DI5): промінь перекрито"
+    icon: mdi:leak-off
+    web_server: {sorting_group_id: group_lines, sorting_weight: 51}
+  - platform: template
+    id: di6_blocked
+    name: "Лінія 6 (DI6): промінь перекрито"
+    icon: mdi:leak-off
+    web_server: {sorting_group_id: group_lines, sorting_weight: 61}
+  - platform: template
+    id: di7_blocked
+    name: "Лінія 7 (DI7): промінь перекрито"
+    icon: mdi:leak-off
+    web_server: {sorting_group_id: group_lines, sorting_weight: 71}
+  - platform: template
+    id: di8_blocked
+    name: "Резерв (DI8): промінь перекрито"
+    icon: mdi:leak-off
+    web_server: {sorting_group_id: group_lines, sorting_weight: 81}
+
+script:
+  # Одне повідомлення серверу. mode: single — другий запит не почнеться, доки не завершився перший: від цього
+  # залежить, що відповідь завжди стосується останнього знімка лічильників.
+  - id: post_counters
+    mode: single
+    then:
+      - http_request.get:
+          # Лямбда виконується один раз, у момент початку запиту: робить знімок лічильників, збільшує seq
+          # і складає адресу …/exec?action=ingest&…&c=…&key=…
+          url: !lambda |-
+            return lines::start_post(id(app_url).state, id(device_key).state,
+                                     wifi::global_wifi_component->wifi_rssi());
+          capture_response: true
+          # Відповідь — близько 100 байт JSON; більша означає сторінку помилки, її початку досить для діагнозу.
+          max_response_buffer_size: 2kB
+          # Сюди приходить будь-яка відповідь сервера, зокрема з кодом помилки HTTP (тоді status_code не 2xx)
+          # і «відповіді не дочекалися» (status_code = -1).
+          on_response:
+            then:
+              - lambda: |-
+                  id(last_result).publish_state(lines::finish_post(response->status_code, body));
+          # А сюди — коли з'єднатися не вдалося взагалі (немає мережі, DNS, TLS).
+          on_error:
+            then:
+              - lambda: |-
+                  id(last_result).publish_state(lines::fail_post());
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          if (!lines::started()) {
+            if (id(last_result).state.empty())
+              id(last_result).publish_state("ПОМИЛКА: опитування входів не запущено (див. журнал)");
+            return;
+          }
+
+          // Сторінка: значення оновлюємо лише коли вони змінилися.
+          sensor::Sensor *const counts[] = {id(di1_count), id(di2_count), id(di3_count), id(di4_count),
+                                            id(di5_count), id(di6_count), id(di7_count), id(di8_count)};
+          binary_sensor::BinarySensor *const blocked[] = {id(di1_blocked), id(di2_blocked), id(di3_blocked),
+                                                          id(di4_blocked), id(di5_blocked), id(di6_blocked),
+                                                          id(di7_blocked), id(di8_blocked)};
+          for (int i = 0; i < 8; i++) {
+            const float n = lines::count(i);
+            if (counts[i]->state != n)
+              counts[i]->publish_state(n);
+            blocked[i]->publish_state(lines::blocked(i));
+          }
+
+          // Страховка: запит, що не завершився за 5 хв, скасовуємо, щоб він не зупинив надсилання назавжди.
+          if (lines::stuck()) {
+            id(post_counters).stop();
+            id(last_result).publish_state(lines::abort_post());
+          }
+
+          // Розклад (docs/sensors.md, розділ 4) — у lines::due().
+          if (!lines::due())
+            return;
+          // Без адреси або ключа не надсилаємо нічого; без Wi-Fi не витрачаємо спробу й номер seq.
+          const char *problem = lines::setup_problem(id(app_url).state, id(device_key).state);
+          if (problem == nullptr && !wifi::global_wifi_component->is_connected())
+            problem = "Немає Wi-Fi";
+          if (problem != nullptr) {
+            if (id(last_result).state != problem)
+              id(last_result).publish_state(problem);
+            return;
+          }
+          id(post_counters).execute();
