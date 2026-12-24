@@ -25,6 +25,7 @@ import http from 'node:http';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startDevServer, REF_DEMO } from '../tools/dev-server.mjs';
+import { VirtualController } from '../tools/virtual-controller.mjs';
 import * as H from './e2e-helpers.mjs';
 
 const TOKEN = 'e2e-token-0123456789ab', PIN = '4321';
@@ -2093,6 +2094,182 @@ if (skip) {
       await page.waitForSelector('.op-status', { timeout: 20000 });
       assert.equal(/op_token/.test(String((await H.storageDump(page)).local.fl_lines_rejected)), false, 'токен зі старого списку прибрано');
       assert.equal(await page.evaluate(() => Api.rejected().length), 1, 'сам запис лишився');
+    }));
+  });
+
+  describe('датчики ліній: віртуальний контролер → Server.gs → планшет і «Керівництво»', () => {
+    const post = (srv, body) => fetch(srv.endpoint, { method: 'POST', body: JSON.stringify({ token: srv.token, device: 'e2e', ...body }) }).then((r) => r.json());
+    const asAdmin = (srv, action, body = {}) => post(srv, { action, admin: PIN, ...body });
+    /* контролер A5 з ключем і датчик на лінії; годинники сервера й контролера «перемотуються» разом (skip) */
+    async function plant(srv, lineId) {
+      assert.equal((await asAdmin(srv, 'save', { table: 'devices', row: { id: 'A5', name: 'Шафа · контролер ліній' } })).ok, true);
+      const key = (await asAdmin(srv, 'device_key', { id: 'A5' })).key;
+      assert.match(key, /^[A-Za-z0-9]{32}$/);
+      assert.equal((await asAdmin(srv, 'save', { table: 'sensors', row: { id: 'SN1', device_id: 'A5', channel: 1, line_id: lineId, name: 'Вихід лінії' } })).ok, true);
+      let off = 0;
+      const now = () => Date.now() + off;
+      srv.project.inspect.clock.set(now);
+      return { key, now, vc: new VirtualController({ url: srv.endpoint, dev: 'A5', key, now }), skip(sec) { off += sec * 1000; } };
+    }
+
+    test('датчик фіксує простій → планшет просить причину → оператор її вказує → відновлення датчик фіксує сам; випуск — на екрані лінії й на плитці', T, () => run({
+      seed: true, config: (srv) => H.remoteConfig(srv.endpoint, srv.token, { device: 'Планшет лінії 1', operator: H.operatorFor('S4', 'Сергій Ткаченко') })
+    }, async ({ page, srv }) => {
+      const P = await plant(srv, 'L1');
+      // лінію запущено з планшета; контролер починає відлік і бачить продукцію
+      assert.equal((await post(srv, { action: 'event', line_id: 'L1', state: 'run', operator: 'Сергій Ткаченко', staff_id: 'S4' })).ok, true);
+      assert.equal((await P.vc.post()).ok, true);
+      P.skip(60); P.vc.pulse(1, 42, { over: 55 });
+      const lastPulse = P.now();                          // час сервера (годинник «перемотано» разом із контролером)
+      assert.equal((await P.vc.post()).events, 0);
+      await page.goto(srv.url + '#/line/L1');
+      await page.waitForSelector('.op-status.st-run');
+      await H.waitLevel(page, 'none');
+      assert.match((await page.textContent('.op-st-out dd')).trim(), /^42 шт · 4[12] шт\/хв$/);
+      assert.equal(await H.exists(page, '.op-need-reason'), false);
+
+      // 130 с без продукції → «Простій» від останнього виробу; на планшеті — прохання вказати причину
+      P.skip(130);
+      assert.equal((await P.vc.post()).events, 1);
+      await page.evaluate(() => App.refresh());
+      await page.waitForSelector('.op-status.st-stop .op-need-reason');
+      assert.match(await page.textContent('.op-need-reason'), /Датчик зафіксував зупинку о \d\d:\d\d\. Вкажіть причину простою/);
+      assert.match(await page.textContent('.op-st-time small'), /за датчиком/);
+      const st = await page.evaluate(() => App.lineStatus('L1'));
+      assert.equal(st.need_reason, true); assert.equal(st.auth, 'sensor');
+      assert.ok(Math.abs(new Date(st.since).getTime() - lastPulse) < 5000, 'простій почався з останнього виробу, а не з моменту виявлення');
+      assert.deepEqual(await H.horizontalOverflow(page), { over: 0, wide: [] });
+      await page.click('[data-act="stop-reason"]');
+      await page.waitForSelector('.op-reasons');
+      assert.match(await page.textContent('.op-dlg-intro'), /Чому зупинилася Лінія фасування №1/);
+      await page.click('.modal-foot .btn.primary');                       // без причини не зберігається
+      assert.equal(await H.exists(page, '.op-reasons'), true);
+      await page.click('.op-reasons .chip[data-value="Перерва"]');
+      await page.click('.modal-foot .btn.primary');
+      await page.waitForSelector('.op-reasons', { state: 'detached' });
+      await H.waitQueueEmpty(page);
+      await page.waitForSelector('.op-need-reason', { state: 'detached' });
+      assert.match(await page.textContent('.op-st-reason'), /Перерва/);
+      const evs = (await H.sheet(srv, 'Журнал стану')).rows.filter((r) => r['ID лінії'] === 'L1');
+      const stop = evs.at(-1);
+      assert.deepEqual([stop['Стан'], stop['Причина'], stop['Хто вказав причину'], stop['Причину підтверджено'], stop['Підтвердження особи'], stop['Оператор']],
+        ['Простій', 'Перерва', 'Сергій Ткаченко', 'Без PIN', 'Датчик', 'Сергій Ткаченко']);
+      assert.match(stop['Пристрій'], /^Датчик · Шафа · контролер ліній · вхід 1$/);
+
+      // продукція пішла знову → «Працює» без участі людини
+      P.skip(200); P.vc.pulse(1, 5, { over: 20 });
+      assert.equal((await P.vc.post()).events, 1);
+      await page.evaluate(() => App.refresh());
+      await page.waitForSelector('.op-status.st-run');
+      assert.match(await page.textContent('.op-st-time small'), /за датчиком/);
+      assert.match((await page.textContent('.op-st-out dd')).trim(), /^47 шт/);
+      // у записах за сьогодні подія датчика має позначку «датчик»
+      await page.waitForSelector('#opTodayBody .op-rec.k-event [data-auth="sensor"]');
+      // плитка на головному екрані
+      await page.goto(srv.url + '#/');
+      await page.waitForSelector('.ltile[data-line="L1"] .lt-out');
+      assert.match((await page.textContent('.ltile[data-line="L1"] .lt-out')).trim(), /^47 шт/);
+      assert.equal(await page.$eval('.ltile[data-line="L1"]', (e) => /вкажіть причину/.test(e.textContent)), false);
+      assert.equal(await H.exists(page, '.ltile[data-line="L2"] .lt-out'), false, 'лінія без датчика — без рядка «Випуск»');
+      // контролер замовк довше порога → на плитці «датчик не на звʼязку»
+      P.skip(15 * 60);
+      await post(srv, { action: 'ping' });
+      await page.evaluate(() => App.refresh());
+      await page.waitForFunction(() => /датчик не на зв.язку/.test(document.querySelector('.ltile[data-line="L1"]').textContent));
+    }));
+
+    test('простій без причини можна пояснити й пізніше — із запису за сьогодні; причина йде через чергу планшета без звʼязку', T, () => run({
+      seed: true, allow: H.NET_NOISE, config: (srv) => H.remoteConfig(srv.endpoint, srv.token, { device: 'Планшет лінії 1', operator: H.operatorFor('S4', 'Сергій Ткаченко') })
+    }, async ({ page, srv }) => {
+      const P = await plant(srv, 'L1');
+      assert.equal((await post(srv, { action: 'event', line_id: 'L1', state: 'run', operator: 'Сергій Ткаченко', staff_id: 'S4' })).ok, true);
+      await P.vc.post();
+      P.skip(60); P.vc.pulse(1, 30, { over: 50 }); await P.vc.post();
+      P.skip(130); assert.equal((await P.vc.post()).events, 1);          // простій без причини
+      P.skip(120); P.vc.pulse(1, 6, { over: 30 }); assert.equal((await P.vc.post()).events, 1);   // лінія вже знову працює
+      await page.goto(srv.url + '#/line/L1');
+      await page.waitForSelector('.op-status.st-run');
+      await H.waitLevel(page, 'none');
+      assert.equal(await H.exists(page, '.op-need-reason'), false, 'лінія працює — великого прохання немає');
+      await page.waitForSelector('#opTodayBody button.op-rec.need-reason');
+      // звʼязок зник: причина лягає в чергу, запис одразу перестає просити причину
+      await H.control(srv, { down: true });
+      await page.click('#opTodayBody button.op-rec.need-reason');
+      await page.waitForSelector('.op-reasons');
+      await page.click('.op-reasons .chip[data-value="Очікування"]');
+      await page.click('.modal-foot .btn.primary');
+      await page.waitForSelector('.op-reasons', { state: 'detached' });
+      await page.waitForFunction(() => Api.queue().some((op) => op.action === 'event_reason'));
+      await page.waitForSelector('#opTodayBody button.op-rec.need-reason', { state: 'detached' });
+      assert.match(await page.textContent('#opTodayBody .op-rec.is-pending'), /Причина простою: Очікування/);
+      await H.control(srv, { down: false });
+      await page.evaluate(() => Api.resume());
+      await H.waitQueueEmpty(page, 30000);
+      const stops = (await H.sheet(srv, 'Журнал стану')).rows.filter((r) => r['ID лінії'] === 'L1' && r['Підтвердження особи'] === 'Датчик' && r['Стан'] === 'Простій');
+      assert.equal(stops.length, 1);
+      assert.deepEqual([stops[0]['Причина'], stops[0]['Хто вказав причину']], ['Очікування', 'Сергій Ткаченко']);
+    }));
+
+    test('керівник додає контролер, отримує ключ (його видно один раз і він ніде не зберігається), додає датчик; контролер із цим ключем приймається', T, () => run({
+      seed: true, config: (srv) => H.remoteConfig(srv.endpoint, srv.token, { device: 'Кабінет керівника' })
+    }, async ({ page, srv }) => {
+      await page.goto(srv.url + '#/m/equipment');
+      await H.emergencyLogin(page, PIN);
+      await page.waitForSelector('[data-m="add-device"]', { timeout: 20000 });
+      assert.equal(await H.exists(page, '[data-m="add-sensor"]'), false, 'датчик додають після контролера');
+      await page.click('[data-m="add-device"]');
+      await page.waitForSelector('.m-formm input[name=id]');
+      await page.fill('.m-formm input[name=id]', 'шафа 5');
+      await page.fill('.m-formm input[name=name]', 'Шафа · контролер ліній');
+      await page.click('.m-formm .modal-foot .btn.primary');
+      assert.match(await page.textContent('.m-formm [data-field="id"] .field-err'), /Латинські літери/);
+      await page.fill('.m-formm input[name=id]', 'A5');
+      await page.click('.m-formm .modal-foot .btn.primary');
+      await page.waitForSelector('.m-formm', { state: 'detached' });
+      await page.waitForSelector('[data-m="device-key"][data-id="A5"]');
+      assert.match(await page.textContent('#m-sensors ~ .m-card'), /ключа ще немає/);
+      await page.click('[data-m="device-key"][data-id="A5"]');
+      await page.waitForSelector('.modal-confirm');
+      await page.click('.modal-confirm .modal-foot .btn.primary');
+      await page.waitForSelector('.m-key code');
+      const key = (await page.textContent('.m-key code')).trim();
+      assert.match(key, /^[A-Za-z0-9]{32}$/);
+      await page.click('.modal-overlay:last-child .modal-foot .btn.primary');
+      await page.waitForSelector('.m-key', { state: 'detached' });
+      // ключа немає ні в браузері, ні в таблиці (там лише хеш), ні в стані застосунку
+      assert.deepEqual(await H.storageHits(page, key), []);
+      assert.equal(await page.evaluate((k) => JSON.stringify(App.state).includes(k) || document.body.innerHTML.includes(k), key), false);
+      const all = await (await fetch(srv.url + '__sheets')).json();
+      assert.equal(JSON.stringify(all).includes(key), false, 'у таблиці ключа немає');
+      const dev = (await H.sheet(srv, 'Контролери')).rows[0];
+      assert.match(dev['Ключ (хеш)'], /^[0-9a-f]{64}$/);
+
+      // датчик: лінія 2, вхід 3 (контролер один — уже вибраний)
+      await page.waitForSelector('[data-m="add-sensor"]');
+      await page.click('[data-m="add-sensor"]');
+      await page.waitForSelector('.m-formm select[name=line_id]');
+      await page.click('.m-formm .modal-foot .btn.primary');
+      assert.match(await page.textContent('.m-formm [data-field="line_id"] .field-err'), /Оберіть лінію/);
+      await page.selectOption('.m-formm select[name=line_id]', 'L2');
+      assert.equal(await page.$eval('.m-formm select[name=device_id]', (e) => e.value), 'A5');
+      await page.fill('.m-formm input[name=channel]', '3');
+      await page.fill('.m-formm input[name=factor]', '12');
+      await page.fill('.m-formm input[name=unit_label]', 'шт');
+      assert.deepEqual(await modalOverflow(page, '.m-formm'), []);
+      await page.click('.m-formm .modal-foot .btn.primary');
+      await page.waitForSelector('.m-formm', { state: 'detached' });
+      await page.waitForSelector('[data-m="edit-sensor"]');
+      const sn = (await H.sheet(srv, 'Датчики')).rows[0];
+      assert.deepEqual([sn['ID контролера'], sn['Вхід'], sn['ID лінії'], sn['Одиниць на імпульс'], sn['Назва']], ['A5', 3, 'L2', 12, 'Датчик · Лінія фасування №2 (дой-пак)']);
+
+      // контролер із цим ключем приймається; з чужим — ні
+      const vc = new VirtualController({ url: srv.endpoint, dev: 'A5', key });
+      assert.equal((await vc.post()).ok, true);
+      assert.equal((await new VirtualController({ url: srv.endpoint, dev: 'A5', key: key.slice(0, -1) + (key.endsWith('x') ? 'y' : 'x') }).post()).error, 'BAD_DEVICE');
+      await page.click('[data-m="refresh-sensors"]');
+      await page.waitForFunction(() => /на зв.язку ·/.test((document.querySelector('#m-sensors ~ .m-card') || document.body).textContent), null, { timeout: 20000 });
+      assert.match(await page.textContent('#m-sensors ~ .m-card'), /virtual 1\.0 · Wi-Fi -\d+ дБм/);
+      assert.deepEqual(await H.horizontalOverflow(page), { over: 0, wide: [] });
     }));
   });
 

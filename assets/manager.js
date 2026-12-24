@@ -443,9 +443,12 @@
       add('Стан', UI.statusPill(r.state, { size: 'sm' }));
       add('Попередній стан', t(lbl('state', r.prev_state)));
       add('Причина', t(r.reason));
+      // причину простою, який зафіксував датчик, вказує людина окремо (або датчик називає її сам)
+      if (r.reason_by) add('Причину вказав', t(r.reason_by) + ' ' + authBadge(r.reason_auth, { full: true }));
       add('Продукт / формат', t(r.product));
       add('Оператор', t(r.operator));
-      add('Підтвердження особи', authBadge(r.auth, { full: true }));
+      add(r.auth === 'sensor' ? 'Хто зафіксував' : 'Підтвердження особи', authBadge(r.auth, { full: true }));
+      if (r.auth === 'sensor') add('Пристрій', t(r.device));
       add('Примітка', t(r.note));
       if (r.flag) add('Позначка', UI.badge(lbl('flag', r.flag), r.flag === 'forced' ? 'soon' : 'bad'));
       add('Мотогодини лінії', r.cum_h !== null && r.cum_h !== undefined ? esc(nf(r.cum_h, 1)) : '');
@@ -801,8 +804,11 @@
         { label: 'Стан', cls: 'm-span', html: function (r) {
           var rs = (r.s.state === 'stop' || r.s.state === 'repair' || r.s.state === 'maint' || r.s.state === 'setup') ? r.s.reason : '';
           var t = App.liveTodayHours(r.s);
+          var sn = App.sensor(r.l.id);
           return UI.statusPill(r.s.state, { size: 'sm', since: r.s.since, pending: !!r.s.pending }) + (rs ? '<small class="muted">' + esc(rs) + '</small>' : '') +
-            '<small class="dim">сьогодні ' + (t > 0.004 ? 'в роботі ' + esc(fmt.hm(t)) : 'не працювала') + '</small>';
+            (r.s.need_reason ? '<small class="c-bad">причину простою не вказано</small>' : '') +
+            '<small class="dim">сьогодні ' + (t > 0.004 ? 'в роботі ' + esc(fmt.hm(t)) : 'не працювала') + '</small>' +
+            (sn ? '<small class="' + (sn.online ? 'dim' : 'c-warn') + '">' + icon('gauge', 14) + ' ' + esc(sn.online ? 'випуск ' + App.sensorText(sn) : 'датчик не на зв’язку · сьогодні ' + App.sensorText(sn)) + '</small>' : '');
         } },
         { label: 'Продукт · оператор', html: function (r) { return (r.s.product ? esc(r.s.product) : '') + (r.s.operator ? '<small class="muted">' + icon('user', 14) + ' ' + esc(r.s.operator) + '</small>' : ''); } },
         { label: 'Останній чек-лист', html: function (r) {
@@ -876,15 +882,27 @@
       if (rows.length > 1) rows.push(tot);
       return rows;
     }
+    /* випуск за датчиками: {line_id: {qty, pulses, gaps, gap_s, by_day}}; порожньо — датчиків немає (стовпця теж) */
+    function outOf(d) { return d && d.output && Object.keys(d.output).length ? d.output : null; }
+    function unitOf(lineId) { var sn = App.sensor(lineId); return (sn && sn.unit_label) || 'шт'; }
     function reportHtml(d, lines) {
-      var rows = reportRows(d, lines), pend = !st.w && !st.wErr;
+      var rows = reportRows(d, lines), pend = !st.w && !st.wErr, out = outOf(d);
       var wCell = function (r, fn) { return r.w ? fn(r.w) : pend ? '<span class="dim">…</span>' : '<span class="dim">—</span>'; };
       var h = st.wErr ? '<div class="box warn m-rep-note">' + icon('alert') + '<span>Роботи за період не завантажено: ' + esc(errText(st.wErr, true)) + '</span></div>' : '';
       if (st.w && st.w.truncated) h += '<div class="box warn m-rep-note">' + icon('alert') + '<span>Робіт за період понад 5000 — враховано лише останні. Виберіть коротший період.</span></div>';
       return h + rtable([
         { label: 'Лінія', cls: 'm-rt-main', html: function (r) { return r.total ? '<b>Усі лінії</b>' : '<b>' + esc(r.l.name) + '</b>'; } },
         { label: 'Робота', html: function (r) { return '<b class="num">' + esc(fmt.hours(r.h.run || 0)) + '</b><small class="dim">' + esc('запусків: ' + (r.s.starts || 0)) + '</small>'; } },
-        { label: 'Простої', html: function (r) { return '<span class="num">' + esc(fmt.hours(r.h.stop || 0)) + '</span>'; } },
+        { label: 'Простої', html: function (r) { return '<span class="num">' + esc(fmt.hours(r.h.stop || 0)) + '</span>'; } }
+      ].concat(out ? [{ label: 'Випуск (датчик)', cls: 'm-rep-out', html: function (r) {
+        if (r.total) return '';
+        var o = out[r.l.id];
+        if (!o) return '<span class="dim">—</span>';
+        var run = r.h.run || 0;
+        return '<b class="num">' + esc(fmt.num(o.qty, 0)) + '</b> <span class="dim">' + esc(unitOf(r.l.id)) + '</span>' +
+          (run > 0.05 && o.qty > 0 ? '<small class="dim">' + esc(fmt.num(o.qty / run, 0) + ' ' + unitOf(r.l.id) + '/год роботи') + '</small>' : '') +
+          (o.gaps ? '<small class="dim">' + esc('мікрозупинок: ' + o.gaps + ' · ' + fmt.duration(o.gap_s * 1000)) + '</small>' : '');
+      } }] : []).concat([
         { label: 'Ремонти', html: function (r) {
           var n = r.s.repairs || 0, rh = r.s.repair_h || 0;
           return '<b class="num' + (n ? ' c-warn' : '') + '">' + n + '</b>' + (rh > 0.004 ? '<small class="dim">' + esc(fmt.hours(rh)) + ' у ремонті</small>' : '');
@@ -897,7 +915,7 @@
             return w.down > 0 ? '<b class="num">' + esc(minText(w.down)) + '</b><small class="dim">' + esc(w.downN + ' ' + fmt.plural(w.downN, ['запис', 'записи', 'записів']) + ' з простоєм') + '</small>' : '<span class="dim">—</span>';
           });
         } }
-      ], rows, { cls: 'm-rep m-wide', empty: 'Ліній немає', attrs: function (r) {
+      ]), rows, { cls: 'm-rep m-wide', empty: 'Ліній немає', attrs: function (r) {
         return r.total ? { class: 'm-tot' } : { 'data-open': 'L|' + r.l.id, class: 'clickable', tabindex: '0', title: 'Журнал лінії за період' };
       } }) + '<p class="dim small m-note">Ремонти — переходи лінії в стан «Ремонт» і час у ньому. Роботи — записи налаштувань, ремонтів, ТО і ППР; простій за роботами — сума поля «Простій лінії, хв» у цих записах.</p>';
     }
@@ -996,7 +1014,7 @@
         if (!s) return;
         var cov = 0;
         (d.compliance[l.id] || []).forEach(function (x) { cov += x.covered; });
-        rows.push({ line: l.name, unit: '', s: s, cov: cov, w: wa ? wa.line[l.id] || NO_WORKS : null });
+        rows.push({ id: l.id, line: l.name, unit: '', s: s, cov: cov, w: wa ? wa.line[l.id] || NO_WORKS : null });
         if (wa) wa.units.filter(function (u) { return u.line_id === l.id; }).forEach(function (u) {
           rows.push({ line: l.name, unit: u.unit_id ? unitName(u.unit_id) : 'без агрегата', s: null, w: u });
         });
@@ -1012,7 +1030,12 @@
       })).concat([
         { label: 'Запусків', csv: function (r) { return r.s ? r.s.starts || 0 : ''; } },
         { label: 'Запусків із чек-листом', csv: function (r) { return r.s ? r.cov : ''; } },
-        { label: 'Ремонтів (переходів у «Ремонт»)', csv: function (r) { return r.s ? r.s.repairs || 0 : ''; } },
+        { label: 'Ремонтів (переходів у «Ремонт»)', csv: function (r) { return r.s ? r.s.repairs || 0 : ''; } }
+      ]).concat(outOf(d) ? [
+        { label: 'Випуск за датчиком', csv: function (r) { var o = r.s && d.output[r.id]; return o ? r2(o.qty) : ''; } },
+        { label: 'Мікрозупинок', csv: function (r) { var o = r.s && d.output[r.id]; return o ? o.gaps || 0 : ''; } },
+        { label: 'Мікрозупинки, хв', csv: function (r) { var o = r.s && d.output[r.id]; return o ? r2((o.gap_s || 0) / 60) : ''; } }
+      ] : []).concat([
         { label: 'Робіт усього', csv: function (r) { return r.w ? r.w.n : ''; } }
       ]).concat(WT.map(function (k) {
         return { label: 'Робіт: ' + LBL.work_type[k], csv: function (r) { return r.w ? r.w.types[k] || 0 : ''; } };
@@ -1705,6 +1728,174 @@
       }
     });
   }
+  /* ---------- датчики ліній і контролери (лічильники продукції; протокол — docs/sensors.md) ---------- */
+  function deviceOnline(d, S) {
+    var seen = d && d.seen ? UI.toDate(d.seen) : null;
+    return !!(seen && App.now().getTime() - seen.getTime() <= ((S && S.sensor_offline_min) || 12) * 60000);
+  }
+  function deviceState(d, S) {
+    if (!d.active) return UI.badge('вимкнений', 'muted');
+    if (!d.has_key) return UI.badge('ключа ще немає', 'soon', { icon: 'alert' });
+    if (!d.seen) return UI.badge('ще не підключався', 'muted');
+    return deviceOnline(d, S) ? UI.badge('на зв’язку · ' + fmt.time(d.seen), 'ok', { icon: 'check' }) :
+      UI.badge('не на зв’язку з ' + fmt.dt(d.seen), 'due', { icon: 'cloudOff' });
+  }
+  function sensorsHtml(a) {
+    var S = a.settings || {}, devs = (a.devices || []).slice().sort(bySort), sens = (a.sensor_rows || []).slice().sort(bySort);
+    var editBtn = function (act, id, label, ic) {
+      return '<button type="button" class="btn sm ghost" data-m="' + act + '" data-id="' + esc(id) + '">' + icon(ic, 16) + '<span>' + esc(label) + '</span></button>';
+    };
+    var intro = '<p class="dim small m-note">' + icon('info', 16) + ' Датчик на виході лінії рахує продукцію; контролер у шафі передає лічильники сюди щохвилини. ' +
+      'За ними «Працює» і «Простій» фіксуються автоматично (з точним часом), а оператор лише вказує причину простою. ' +
+      'Порядок підключення: 1) додайте контролер і створіть йому ключ; 2) додайте датчик для кожної лінії (вхід контролера → лінія); 3) запишіть у контролер адресу, ID і ключ.</p>';
+    var dt = rtable([
+      { label: 'Контролер', cls: 'm-rt-main', html: function (d) { return '<b>' + esc(d.name) + '</b><small class="dim">ID: ' + esc(d.id) + (d.place ? ' · ' + esc(d.place) : '') + '</small>'; } },
+      { label: 'Стан', html: function (d) { return deviceState(d, S); } },
+      { label: 'Ключ', html: function (d) { return d.has_key ? 'видано' + (d.key_set ? ' ' + esc(fmt.date(d.key_set)) : '') : '<span class="dim">немає</span>'; } },
+      { label: 'Прошивка · сигнал', html: function (d) {
+        return [d.fw ? esc(d.fw) : '', d.rssi !== null && d.rssi !== undefined && d.rssi !== '' ? 'Wi-Fi ' + esc(String(d.rssi)) + ' дБм' : ''].filter(Boolean).join(' · ');
+      } },
+      { label: '', cls: 'm-rt-act', html: function (d) { return editBtn('device-key', d.id, d.has_key ? 'Новий ключ' : 'Створити ключ', 'key') + editBtn('edit-device', d.id, 'Змінити', 'edit'); } }
+    ], devs, { cls: 'm-wide', empty: 'Контролерів ще немає' });
+    var st = rtable([
+      { label: 'Лінія', cls: 'm-rt-main', html: function (x) { return '<b>' + esc(lineName(x.line_id)) + '</b><small class="dim">' + esc(x.name || '') + '</small>'; } },
+      { label: 'Контролер · вхід', html: function (x) { var d = findIn(devs, x.device_id); return esc((d ? d.name : x.device_id) + ' · DI' + x.channel); } },
+      { label: 'Рахує', html: function (x) {
+        var f = x.factor > 0 ? x.factor : 1, u = x.unit_label || 'шт';
+        return esc(f === 1 ? u : '1 імпульс = ' + fmt.num(f, 2) + ' ' + u) + (x.meter_id ? '<small class="dim">→ лічильник «' + esc((meterAny(x.meter_id) || {}).name || x.meter_id) + '»</small>' : '');
+      } },
+      { label: 'Пороги', html: function (x) {
+        return esc('простій після ' + (x.stop_sec > 0 ? x.stop_sec : (S.sensor_stop_sec || 120)) + ' с') +
+          '<small class="dim">' + esc('запуск із ' + (x.start_count > 0 ? x.start_count : (S.sensor_start_count || 3)) + ' виробів · мікрозупинка від ' + (x.micro_sec > 0 ? x.micro_sec : 10) + ' с') + '</small>';
+      } },
+      { label: 'Зараз', html: function (x) {
+        if (!x.active) return UI.badge('вимкнений', 'muted');
+        var v = a.sensors && a.sensors[x.line_id];
+        if (!v || v.id !== x.id) return '<span class="dim">—</span>';
+        if (!x.seen) return UI.badge('даних ще не було', 'muted');
+        return (v.online ? '' : UI.badge('не на зв’язку', 'due', { icon: 'cloudOff' }) + ' ') + '<span class="num">' + esc(App.sensorText(v)) + '</span>' +
+          (v.last_pulse ? '<small class="dim">остання продукція ' + esc(fmt.dt(v.last_pulse)) + '</small>' : '');
+      } },
+      { label: '', cls: 'm-rt-act', html: function (x) { return editBtn('edit-sensor', x.id, 'Змінити', 'edit'); } }
+    ], sens, { cls: 'm-wide', empty: 'Датчиків ще немає' });
+    return '<div class="section-title" id="m-sensors">Датчики ліній і контролери</div>' + intro +
+      card('Контролери', dt, { icon: 'cpu', flush: true, cls: 'm-card-tbl',
+        act: (devs.length ? actBtn('refresh-sensors', 'Оновити', 'refresh', { title: 'Оновити стан контролерів і датчиків' }) + ' ' : '') + actBtn('add-device', 'Додати контролер', 'plus') }) +
+      card('Датчики', st, { icon: 'gauge', flush: true, cls: 'm-card-tbl', act: devs.length ? actBtn('add-sensor', 'Додати датчик', 'plus') : '' });
+  }
+  function deviceForm(d, a, onSaved) {
+    var isNew = !d;
+    var body = '<div class="form-grid">' +
+      (isNew ? UI.field.text({ name: 'id', label: 'ID контролера', required: true, maxLength: 40, placeholder: 'Напр., A5',
+        hint: 'Латинські літери й цифри. Цей самий ID записують у контролер; потім його не змінюють.' }) : '') +
+      UI.field.text({ name: 'name', label: 'Назва', value: d ? d.name : '', required: true, maxLength: 200, placeholder: 'Напр., Шафа ХВО · контролер ліній', className: isNew ? '' : 'span-2' }) +
+      UI.field.text({ name: 'place', label: 'Де встановлено', value: d ? d.place : '', maxLength: 200, className: 'span-2' }) +
+      UI.field.textarea({ name: 'notes', label: 'Примітки', value: d ? d.notes : '', rows: 2, maxLength: 2000, className: 'span-2' }) +
+      (d ? UI.field.check({ name: 'active', label: 'Активний (приймати дані)', value: d.active !== false, className: 'span-2' }) : '') + '</div>';
+    formModal({
+      title: isNew ? 'Новий контролер' : 'Контролер: ' + d.name, body: body,
+      validate: function (v) {
+        var e = {};
+        if (isNew && !/^[A-Za-z0-9_.:\-]{1,40}$/.test(v.id || '')) e.id = 'Латинські літери, цифри, _ . : - (без пробілів)';
+        else if (isNew && findIn(a.devices, v.id)) e.id = 'Контролер із таким ID уже є';
+        if (!v.name) e.name = 'Вкажіть назву контролера';
+        return e;
+      },
+      submit: function (v) {
+        var row = { id: isNew ? v.id : d.id, name: v.name, place: v.place, notes: v.notes };
+        if (!isNew) row.active = !!v.active;
+        return saveRow('devices', row).then(function () {
+          UI.toast(isNew ? 'Контролер додано. Тепер створіть йому ключ.' : 'Контролер збережено', { tone: 'ok' });
+          if (onSaved) onSaved();
+          return true;
+        }, function (e) { UI.alert({ title: 'Не збережено', text: e.message }); return false; });
+      }
+    });
+  }
+  /* новий ключ контролера: показується один раз (у таблиці — лише хеш); попередній одразу перестає діяти */
+  function issueKey(d, after) {
+    if (!d) return;
+    UI.confirm({ title: d.has_key ? 'Створити новий ключ?' : 'Створити ключ контролера?', ok: 'Створити ключ', danger: !!d.has_key,
+      text: d.has_key ? 'Попередній ключ контролера «' + d.name + '» одразу перестане діяти: дані від нього не прийматимуться, доки в контролер не запишуть новий ключ.' :
+        'Ключ буде показано один раз — його записують у налаштування контролера «' + d.name + '».' }).then(function (y) {
+      if (!y) return;
+      Api.call('device_key', { id: d.id }).then(function (r) {
+        if (!r || !r.ok) { UI.alert({ title: 'Ключ не створено', text: errText(r) }); return; }
+        touched();
+        var box = UI.el('div', { class: 'm-keybox' });
+        box.innerHTML = '<p>Запишіть цей ключ у налаштування контролера <b>' + esc(d.name) + '</b> (ID <code>' + esc(d.id) + '</code>). ' +
+          '<b>Вдруге ключ не показується</b>: у таблиці зберігається лише його хеш. Якщо загубите — створіть новий.</p>' +
+          '<div class="m-key"><code>' + esc(r.key) + '</code></div>' +
+          '<p class="dim small">Адреса сервера для контролера — та сама адреса …/exec, що й у планшетів. Токен планшетів контролеру не потрібен.</p>';
+        var md = UI.modal({ title: 'Ключ контролера', size: 'md', className: 'm-modal', body: box, actions: [
+          { label: 'Скопіювати', icon: 'copy', tone: 'ghost', onClick: function () {
+            var done = function (ok) { UI.toast(ok ? 'Ключ скопійовано' : 'Не вдалося скопіювати — виділіть ключ і скопіюйте вручну', { tone: ok ? 'ok' : 'info' }); };
+            try { navigator.clipboard.writeText(r.key).then(function () { done(true); }, function () { done(false); }); } catch (e) { done(false); }
+            return false;
+          } },
+          { label: 'Готово, ключ записано', tone: 'primary', value: true }] });
+        md.result.then(function () { if (after) after(); });
+      });
+    });
+  }
+  function sensorForm(x, a, onSaved) {
+    var isNew = !x, S = a.settings || {};
+    var lines = a.lines.filter(function (l) { return l.active || (x && x.line_id === l.id); }).sort(bySort);
+    var devs = (a.devices || []).filter(function (d) { return d.active || (x && x.device_id === d.id); }).sort(bySort);
+    var meterOpts = function (lineId) {
+      return (a.meters || []).filter(function (m) { return m.line_id === lineId && (m.active || (x && x.meter_id === m.id)); }).sort(bySort)
+        .map(function (m) { return { value: m.id, label: m.name + (m.unit_label ? ', ' + m.unit_label : '') + (m.mode === 'inc' ? '' : ' (показник наростаючий)') }; });
+    };
+    var line0 = x ? x.line_id : '';
+    var body = '<div class="form-grid">' +
+      UI.field.select({ name: 'line_id', label: 'Лінія', value: line0, required: true, placeholder: '— оберіть лінію —', options: lines.map(function (l) { return { value: l.id, label: l.name }; }) }) +
+      UI.field.text({ name: 'name', label: 'Назва датчика', value: x ? x.name : '', maxLength: 200, placeholder: 'Напр., Вихід етикетувальника' }) +
+      UI.field.select({ name: 'device_id', label: 'Контролер', value: x ? x.device_id : (devs.length === 1 ? devs[0].id : ''), required: true, placeholder: '— оберіть контролер —',
+        options: devs.map(function (d) { return { value: d.id, label: d.name + ' (' + d.id + ')' }; }) }) +
+      UI.field.number({ name: 'channel', label: 'Вхід контролера (DI)', value: x ? x.channel : null, required: true, hint: 'Номер входу, до якого підключено датчик: 1–16' }) +
+      UI.field.text({ name: 'unit_label', label: 'Одиниця', value: x ? x.unit_label : 'шт', maxLength: 20, datalist: ['шт', 'ящ', 'уп', 'кг', 'л'] }) +
+      UI.field.number({ name: 'factor', label: 'Одиниць на імпульс', value: x ? x.factor : null, placeholder: '1', hint: '1 — датчик бачить кожен виріб; 12 — якщо рахує ящики по 12' }) +
+      UI.field.number({ name: 'stop_sec', label: 'Простій, якщо продукції немає', value: x ? x.stop_sec : null, unit: 'с', placeholder: String(S.sensor_stop_sec || 120),
+        hint: 'Коротші паузи — мікрозупинки. Порожньо — загальне налаштування' }) +
+      UI.field.number({ name: 'start_count', label: 'Запуск після простою', value: x ? x.start_count : null, unit: 'виробів', placeholder: String(S.sensor_start_count || 3),
+        hint: 'Скільки виробів поспіль означають, що лінія знову працює' }) +
+      UI.field.number({ name: 'micro_sec', label: 'Мікрозупинка від', value: x ? x.micro_sec : null, unit: 'с', placeholder: '10', hint: 'Найкоротша пауза, яку рахувати мікрозупинкою' }) +
+      UI.field.select({ name: 'meter_id', label: 'Лічильник для регламенту ТО', value: x ? x.meter_id : '', placeholder: '— не вести —', options: meterOpts(line0),
+        hint: 'Добовий випуск додаватиметься до цього лічильника (тип «Приріст») — для робіт ТО «кожні N виробів»' }) +
+      (x ? UI.field.check({ name: 'active', label: 'Активний (вести стан лінії та випуск)', value: x.active !== false, className: 'span-2' }) : '') +
+      (x && x.seen ? '<p class="dim small span-2">Якщо змінити лінію, контролер або вхід — відлік датчика почнеться заново (уже записаний випуск збережеться).</p>' : '') + '</div>';
+    formModal({
+      title: isNew ? 'Новий датчик лінії' : 'Датчик: ' + (x.name || lineName(x.line_id)), body: body, size: 'lg',
+      onOpen: function (md) {
+        var ls = md.body.querySelector('select[name="line_id"]'), ms = md.body.querySelector('select[name="meter_id"]');
+        ls.addEventListener('change', function () {
+          var cur = ms.value;
+          ms.innerHTML = '<option value="">— не вести —</option>' + meterOpts(ls.value).map(function (o) {
+            return '<option value="' + esc(o.value) + '"' + (o.value === cur ? ' selected' : '') + '>' + esc(o.label) + '</option>';
+          }).join('');
+        });
+      },
+      validate: function (v, mm) {
+        var e = {};
+        if (!v.line_id) e.line_id = 'Оберіть лінію';
+        if (!v.device_id) e.device_id = 'Оберіть контролер';
+        numErrs(mm.body, v, e, { channel: { required: true, int: true, min: 1, max: 16 }, factor: { gt: 0, max: 100000 }, stop_sec: { min: 20, max: 3600 },
+          start_count: { int: true, min: 1, max: 1000 }, micro_sec: { min: 2, max: 600 } });
+        return e;
+      },
+      submit: function (v) {
+        var row = { id: isNew ? Api.newId() : x.id, line_id: v.line_id, device_id: v.device_id, channel: v.channel, name: v.name, unit_label: v.unit_label || 'шт',
+          factor: v.factor, stop_sec: v.stop_sec, start_count: v.start_count, micro_sec: v.micro_sec, meter_id: v.meter_id || '' };
+        if (!isNew) row.active = !!v.active;
+        return saveRow('sensors', row).then(function () {
+          UI.toast(isNew ? 'Датчик додано. Перші дані контролера стануть початком відліку.' : 'Датчик збережено', { tone: 'ok' });
+          if (onSaved) onSaved();
+          return true;
+        }, function (e) { UI.alert({ title: 'Не збережено', text: e.message }); return false; });
+      }
+    });
+  }
+
   function equipmentView(p, host, ctx) {
     var sh = shell(host, 'equipment', { title: 'Обладнання', actions: actBtn('add-line', 'Додати лінію', 'plus', { tone: 'primary' }) });
     var st = { a: cache.admin, err: null };
@@ -1729,6 +1920,7 @@
       if (!act.length) h += UI.emptyState({ icon: 'box', title: 'Ліній ще немає', text: 'Додайте першу лінію, потім — її агрегати, чек-лист запуску, лічильники й регламент ТО.', action: { label: 'Додати лінію', action: 'add-line' } });
       else h += '<div class="m-lgrid">' + act.map(lineCard).join('') + '</div>';
       if (off.length) h += '<div class="section-title">Вимкнені лінії · ' + off.length + '</div><div class="m-lgrid">' + off.map(lineCard).join('') + '</div>';
+      if (act.length || (a.devices || []).length) h += sensorsHtml(a);
       h += '<p class="dim small m-note">' + icon('info', 16) + ' Довідники зберігаються в Google-таблиці (аркуші «Лінії», «Агрегати», «Чек-листи і параметри», «Лічильники», «Регламент ТО і ППР», «Персонал»). Їх можна змінювати тут або прямо в таблиці.</p>';
       sh.body.innerHTML = h;
     }
@@ -1745,7 +1937,14 @@
       var a = b.getAttribute('data-m') || b.getAttribute('data-action');
       if (a === 'add-line') lineForm(null, function (row, isNew) { if (isNew && row) App.go('#/m/equipment/' + encodeURIComponent(row.id)); else load(true); });
       else if (a === 'retry') { st.err = null; draw(); load(true); }
+      else if (a === 'refresh-sensors') { reload(); UI.toast('Стан оновлюється…', { tone: 'info', ms: 1500 }); }
+      else if (a === 'add-device') deviceForm(null, st.a, reload);
+      else if (a === 'edit-device') deviceForm(findIn(st.a.devices, b.getAttribute('data-id')), st.a, reload);
+      else if (a === 'device-key') issueKey(findIn(st.a.devices, b.getAttribute('data-id')), reload);
+      else if (a === 'add-sensor') sensorForm(null, st.a, reload);
+      else if (a === 'edit-sensor') sensorForm(findIn(st.a.sensor_rows, b.getAttribute('data-id')), st.a, reload);
     });
+    function reload() { load(true); }
     draw();
     load(false);
     return { onBoot: function (s, meta) { if (!(meta && meta.source === 'queue')) load(false); }, onQueue: function () {} };

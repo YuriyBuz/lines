@@ -136,8 +136,12 @@ App.route(pattern, handler, opts?)
          min,max,target,options:[…],required,critical,hint,sort,active}],
   meters:[{…, value, value_ts, avg_per_day}], rules:[…без notify],
   staff:[{id,name,role,line_ids:[…],pin_hash|null,active,sort}],
-  status:{[line_id]: статус (нижче)}, due:[due-обʼєкти], avg_h:{[line_id]:год/добу}, avg_meter:{[meter_id]:…} }
+  status:{[line_id]: статус (нижче)}, due:[due-обʼєкти], avg_h:{[line_id]:год/добу}, avg_meter:{[meter_id]:…},
+  sensors:{[line_id]: датчик лінії (нижче)} /*лише лінії, що мають активний датчик*/ }
 ```
+
+Керівнику (`admin:true`) bootstrap додає довідники датчиків: `devices:[{id,name,place,notes,sort,active,created,
+has_key,key_set,seen,fw,rssi,up,…}]` (хеша ключа немає — лише `has_key`) і `sensor_rows:[…рядки «Датчики»]`.
 
 Не змінюйте `App.state` вручну. Довідники — лише активні записи (керівнику з повним переліком
 потрібен `Api.call('bootstrap', {}, {admin:true})`).
@@ -153,6 +157,8 @@ App.route(pattern, handler, opts?)
 | `App.lineStatus(lineId)` | статус лінії **з оптимістичним накладанням черги** (нижче) |
 | `App.dueFor(lineId)` | due-обʼєкти лінії з `state.due` (відсортовані: due, soon, ok, none) |
 | `App.now()` | `Date` з поправкою годинника (= `Api.now()`). Моменти, запамʼятані як `Date.now()` пристрою (напр. `Api.net().boot_at`), для показу переводьте в час сервера: `+ Api.skew()` («дані на …» так і робить) |
+| `App.sensor(lineId)` | датчик лінії з `state.sensors` або `null`; `online` перераховано за часом планшета (`sensor_offline_min`), `today` / `hour` обнулено, якщо bootstrap учорашній |
+| `App.sensorText(sensor)` | «1 240 шт · 38 шт/хв» (темп — лише на звʼязку й коли він > 0) |
 | `App.liveTodayHours(status)` | години роботи за СЬОГОДНІ (день заводу): `today_h` + робота після моменту bootstrap; bootstrap учорашній (офлайн через північ) → рахується від півночі |
 | `App.checkMissing(status)` | лінія працює без чек-листа запуску — одне правило для плитки, екрана лінії й таблиці керівника: `status.start_uncovered` (запуск ЦІЄЇ роботи позначено «без чек-листа» і відтоді чек-листа запуску не пройдено; пізній чек-лист закриває питання). Не за часом від `work_since`: запуск із чек-листом, що вже минув (довга підготовка, простій і відновлення), — не порушення; довга зміна — окремо `long_run`. Сервер старішої версії (без поля) — лише `flag` поточної події |
 | `App.refresh()` | надіслати чергу + свіжий bootstrap → `Promise<відповідь>` |
@@ -167,7 +173,18 @@ App.route(pattern, handler, opts?)
   long_run /*робота (не «Не працює») триває ≥ long_run_hours*/, work_since /*ISO: початок поточної роботи (вихід із «Не працює»)*/,
   ran_since_off /*лінія була в «Працює» / «Простій» після останнього «Не працює»: наступне «Працює» — НЕ запуск*/,
   start_uncovered /*запуск поточної роботи — «без чек-листа», і чек-листа запуску відтоді не було (App.checkMissing)*/,
+  auth /*підтвердження чинної події: 'pin' | 'none' | 'offline' | 'unverified' | 'sensor' (подію зафіксував датчик) | ''*/,
+  need_reason /*чинний стан — простій без причини (його зафіксував датчик): планшет просить її вказати*/,
   as_of /*ISO: коли пораховано (boot.now)*/, pending /*к-сть неnадісланих операцій цієї лінії*/ }
+```
+
+Датчик лінії (`state.sensors[line_id]`, `App.sensor`; протокол і правила — [sensors.md](sensors.md)):
+
+```
+{ id, name, line_id, device_id, channel, unit_label,
+  online /*контролер виходив на звʼязок за останні sensor_offline_min хв*/, seen /*ISO*/, last_pulse /*ISO | null*/,
+  rate /*одиниць за хвилину за останній інтервал; null — не на звʼязку*/, today, hour /*випуск за добу заводу й поточну годину*/,
+  blocked /*промінь перекрито ≥ sensor_block_sec*/, pending /*є імпульси, що ще не підтвердили запуск*/ }
 ```
 
 `start_check_valid`: чек-лист запуску «витрачається» **завершенням роботи** — першим переходом у «Не працює» після
@@ -176,7 +193,8 @@ App.route(pattern, handler, opts?)
 (підготовка до роботи). `ran_since_off` потрібен клієнту, щоб так само вирішити для подій черги.
 
 Накладання: кожна операція черги `event` змінює `state/since/product/operator/staff_id/reason/note/
-event_id/flag/work_since/start_uncovered`; `checklist` — `last_check` (`result:null, pending:true`),
+event_id/flag/work_since/start_uncovered` (і скидає `auth`, `need_reason`); `event_reason` для чинної події
+(`event_id` збігається) — `reason`, `note`, `need_reason:false`; `checklist` — `last_check` (`result:null, pending:true`),
 `start_check_valid=true` і `start_uncovered=false` для `start`, і `then_event` як подію. `flag:'no_checklist'` — як у ядрі, лише для
 ЗАПУСКУ (перше «Працює» після «Не працює» без чинного чек-листа, коли `require_start_checklist`), а не для
 повернення в роботу після налаштування / ремонту; подія черги, що переводить у «Не працює» лінію, яка працювала
@@ -320,7 +338,10 @@ can_admin, issues: [{emp_id, name, problem, text}], issues_total, synced_at, not
 
 ### 4.2 Запис оператора — `Api.write(action, params, opts?)`
 
-`action` ∈ `event | checklist | work | reading` (інші → `{ok:false,error:'BAD_REQUEST'}`).
+`action` ∈ `event | checklist | work | reading | event_reason` (інші → `{ok:false,error:'BAD_REQUEST'}`).
+`event_reason {line_id, event_id, ts /*час події*/, reason, note?, operator, staff_id}` — причина простою, який
+зафіксував датчик: дописується до тієї самої події (`reason_by`, `reason_auth`), нової події не створює; повтор із
+тією самою причиною — `duplicate:true`, з іншою — `BAD_REQUEST`.
 Задає `params.id = Api.newId()` і `params.ts = Api.now().toISOString()`, якщо їх немає;
 для `checklist` з `then_event` без `id` — `then_event.id = id + '-e'`. Операція потрапляє в постійну
 чергу (`localStorage 'fl_lines_queue'`), надсилання починається одразу. → `Promise`:
@@ -634,6 +655,10 @@ Operator.openWorkForm({ line_id: 'L2', mode: 'rule', rule_id: 'R3', heading: 'П
   .then((r) => { if (r) return Promise.all(r.writes); });
 ```
 
+Причина простою, який зафіксував датчик: кнопка «Вказати причину простою» на екрані лінії (`[data-act="stop-reason"]`,
+коли `status.need_reason`) або запис простою без причини в «Записи за сьогодні» (`button.op-rec.need-reason`) →
+вікно з тими самими причинами, що й «Простій» → `Api.write('event_reason', …)`.
+
 Записи з екранів оператора йдуть через внутрішню обгортку над `Api.write` (позначає дані лінії застарілими після
 підтвердження). Її додатковий `Api.flush(true)` через 80 мс після запису був обходом гонки в `Api.flush`, яку
 виправлено (див. §4.3) — тепер він нешкідливий і не потрібен новому коду.
@@ -646,6 +671,10 @@ Operator.openWorkForm({ line_id: 'L2', mode: 'rule', rule_id: 'R3', heading: 'П
 | `Manager.openCheck(id, ts?, onDone?)` | чек-лист із відповідями (`check_detail`) і кнопкою «Анулювати» → `Promise` закриття |
 | `Manager.openRecord(kind, row, onDone?)` | картка запису журналу; `kind`: `'events' \| 'checks' \| 'works' \| 'readings'` (`checks` → `openCheck`); «Анулювати» → `void` з причиною; `onDone()` — після анулювання |
 | `Manager.refreshCache()` | скинути кеш розділу (довідники керівника, огляд, план) — наступний показ завантажить свіжі дані |
+
+«Обладнання» має розділ «Датчики ліній і контролери» (`#m-sensors`): контролер (`save` у `devices`), ключ
+(`Api.call('device_key', {id})` → `{ok, id, key}` — ключ показується один раз і ніде не зберігається), датчик
+(`save` у `sensors`). Кнопки: `[data-m="add-device|edit-device|device-key|add-sensor|edit-sensor|refresh-sensors"]`.
 
 Розділи керівника — `#/m/<id>` з канонічними id (§1.4): **`maintenance`** для «ТО і ППР» (`maint` — псевдонім).
 Дії керівника — `Api.call` (потрібен звʼязок); доступ — після `App.requireAdmin()` (PIN).
@@ -695,6 +724,10 @@ node tools/dev-server.mjs --seed --ref   # + ВИГАДАНИЙ довідник
 `import { REF_DEMO } from '../tools/dev-server.mjs'` — сам вигаданий довідник (`people`, `positions`, `sentinel` — «чутливі» значення,
 яких на планшеті бути не повинно). `srv.project.globals` — сервіси Apps Script емулятора (напр. змінити `API_TOKEN` у властивостях скрипту).
 
+Датчики ліній без шафи: `tools/virtual-controller.mjs` — віртуальний контролер (ті самі повідомлення `ingest`, що й
+прошивка; з командного рядка або класом `VirtualController` у тестах), див. [sensors.md](sensors.md) §7. У тестах час
+сервера «перемотують» разом із контролером: `srv.project.inspect.clock.set(() => Date.now() + зсув)`.
+
 Тести: `npm test` — ядро і сервер (без встановлень); `npm run test:e2e` — Playwright (глобальний пакет, headless Chromium;
 без Playwright файл пропускається з поясненням); `npm run test:all` — усе. Сценарії e2e: демо-режим (майстер, повна зміна
 оператора, керівник: огляд, річний графік, нова лінія / агрегат / пункт / регламент), віддалений режим через емулятор
@@ -702,5 +735,6 @@ node tools/dev-server.mjs --seed --ref   # + ВИГАДАНИЙ довідник
 (сервер обриває й запити сервіс-воркера — оболонка лише з кешу), ТО з екрана лінії, анулювання в журналі), вхід за PIN
 (вибір лише зі списку, позначки довіри в аркушах, пауза після невірних PIN → «Працювати без підтвердження», PIN і токени
 у сховищах браузера), вхід керівника (окремий `scope`, завершення без дій і коли зміну починає інша людина), обмежене
-«Налаштування пристрою», довідник персоналу (`ref: true`), захист службових адрес емулятора, 360 px без горизонтальної
+«Налаштування пристрою», довідник персоналу (`ref: true`), датчики ліній (віртуальний контролер: простій від датчика →
+причина з планшета, причина з черги без звʼязку, контролер і ключ у керівника), захист службових адрес емулятора, 360 px без горизонтальної
 прокрутки (і клавіатура PIN на 360×640), без помилок у консолі.

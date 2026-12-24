@@ -575,3 +575,12 @@ th.m-ja{white-space:normal;width:136px;min-width:120px}
   .m-kpis > :last-child:nth-child(3n+1){grid-column:1 / -1}
   @page{margin:12mm}
 }
+
+/* ---- датчики ліній і контролери ---- */
+.m-rt-act{white-space:nowrap;text-align:right}
+.m-rt-act .btn + .btn{margin-left:6px}
+.m-keybox p{margin:0 0 12px}
+.m-key{padding:14px 16px;border:1px dashed var(--accent-line);border-radius:var(--r-lg);background:var(--panel-2);margin:0 0 12px;text-align:center}
+.m-key code{font-family:var(--f-mono);font-size:19px;letter-spacing:.06em;overflow-wrap:anywhere;user-select:all}
+.m-rep-out small{display:block}
+

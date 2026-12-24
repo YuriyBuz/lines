@@ -45,10 +45,10 @@ function controller(f, key, id = 'A5', channels = 8) {
   const blank = () => ({ n: 0, last: null, first: null, gaps: 0, gap_s: 0, blk: 0 });
   const c = {
     id, key, boot: 1001, seq: 0, ch: Array.from({ length: channels }, blank),
-    /* count імпульсів на вході i: останній — щойно, перший — over секунд тому */
-    pulse(i, count, over = 0) {
+    /* count імпульсів на вході i: перший — over секунд тому, останній — ago секунд тому (типово щойно) */
+    pulse(i, count, over = 0, ago = 0) {
       const x = c.ch[i - 1];
-      x.n += count; x.last = f.t;
+      x.n += count; x.last = f.t - ago * 1000;
       if (x.first === null) x.first = f.t - over * 1000;
       return c;
     },
@@ -292,12 +292,22 @@ describe('датчики: стан лінії', () => {
     assert.equal(f.ok(f.ctl.post()).events, 1);
     const stop = f.events()[1];
     assert.equal(stop.state, 'stop'); assert.equal(iso(stop.ts), iso(t0)); assert.equal(stop.cum_h, 0);
+    // причину такого простою датчик називає сам — людину про неї не питають
+    assert.equal(stop.reason, 'Немає продукції після запуску'); assert.equal(stop.reason_by, 'Датчик'); assert.equal(stop.reason_auth, 'sensor');
+    const st = f.ok(f.call('bootstrap')).status.L1;
+    assert.equal(st.state, 'stop'); assert.equal(st.need_reason, false); assert.equal(st.auth, 'sensor');
+    // людина все ж фіксує «Простій» зі своєю причиною — це вже новий запис, причина датчика не затирається
+    f.tick(30);
+    f.ev('stop', { reason: 'Перерва', operator: 'Олена' });
+    const evs = f.events();
+    assert.equal(evs.length, 3);
+    assert.equal(evs[1].reason, 'Немає продукції після запуску'); assert.equal(evs[2].reason, 'Перерва'); assert.equal(evs[2].auth, 'unknown');
   });
 
   test('«Простій» → пішли імпульси → «Працює» з часом першого імпульсу; одного-двох імпульсів замало', () => {
     const f = running();
     f.tick(60); f.ev('stop', { reason: 'Перерва', operator: 'Олена' });
-    f.tick(60); f.ctl.pulse(1, 2, 5);
+    f.tick(90); f.ctl.pulse(1, 2, 5);
     assert.equal(f.ok(f.ctl.post()).events, 0);
     assert.equal(f.sensor().pend, 2);
     assert.equal(f.ok(f.call('bootstrap')).sensors.L1.pending, true);
@@ -386,14 +396,93 @@ describe('датчики: стан лінії', () => {
   test('стан змінили вручну, поки потік ще не підтверджено, — відлік потоку починається заново', () => {
     const f = running();
     f.tick(10); f.ev('stop', { reason: 'Перерва' });
-    f.tick(30); f.ctl.pulse(1, 2, 5);
+    f.tick(90); f.ctl.pulse(1, 2, 5);
     f.ok(f.ctl.post());
     assert.equal(f.sensor().pend, 2);
     f.tick(10); f.ev('setup');
-    f.tick(20); f.ctl.pulse(1, 2, 5);
+    f.tick(20);
     f.ok(f.ctl.post());
-    assert.equal(f.sensor().pend, 2, 'імпульси до «Налаштування» не рахуються');
+    assert.equal(f.sensor().pend, 0, 'імпульси до «Налаштування» не рахуються');
+    f.tick(60); f.ctl.pulse(1, 2, 5);
+    f.ok(f.ctl.post());
+    assert.equal(f.sensor().pend, 2);
     assert.equal(f.line().cur_state, 'setup');
+  });
+
+  test('людина натиснула «Простій», а з транспортера ще сходять вироби: «хвіст» у першу хвилину лінію не запускає', () => {
+    const f = running();
+    f.tick(60); f.ctl.pulse(1, 40, 55);
+    f.ok(f.ctl.post());
+    f.tick(5); f.ev('stop', { reason: 'Немає сировини / тари', operator: 'Олена' });
+    const pressed = f.t;
+    f.tick(55); f.ctl.pulse(1, 9, 50, 12);             // 9 виробів: з 5-ї по 43-тю секунду після натискання
+    assert.equal(f.ok(f.ctl.post()).events, 0);
+    assert.equal(f.sensor().pend, 0);
+    assert.equal(f.sensor().total, 49, 'у випуск вони потрапили');
+    f.tick(300);
+    assert.equal(f.ok(f.ctl.post()).events, 0);
+    const l = f.line();
+    assert.equal(l.cur_state, 'stop'); assert.equal(iso(l.cur_since), iso(pressed));
+    assert.deepEqual(f.events().map((e) => e.state), ['run', 'stop'], 'жодних зайвих «Працює» / «Простій»');
+    // справжнє відновлення — пізніше: рахується
+    f.tick(60); f.ctl.pulse(1, 6, 30);
+    assert.equal(f.ok(f.ctl.post()).events, 1);
+    assert.equal(f.line().cur_state, 'run');
+  });
+
+  test('лінія відновилася менш ніж за хвилину після ручного «Простою» — запуск фіксується з наступним повідомленням', () => {
+    const f = running();
+    f.tick(60); f.ctl.pulse(1, 40, 55);
+    f.ok(f.ctl.post());
+    f.tick(5); f.ev('stop', { reason: 'Перерва' });
+    const pressed = f.t;
+    f.tick(50); f.ctl.pulse(1, 8, 20);                 // пішла знову через 30 с
+    assert.equal(f.ok(f.ctl.post()).events, 0, 'перша хвилина після натискання — ще не доказ');
+    f.tick(60); f.ctl.pulse(1, 30, 58);
+    assert.equal(f.ok(f.ctl.post()).events, 1);
+    const run = f.events().at(-1);
+    assert.equal(run.state, 'run');
+    assert.ok(run.ts.getTime() > pressed && run.ts.getTime() <= pressed + 60e3, 'початок роботи — у межах хвилини після натискання');
+  });
+
+  test('датчик уже зафіксував простій, а людина натискає «Простій» із причиною (планшет ще не оновився): один запис, причина — від людини', () => {
+    const f = running();
+    f.save('staff', { id: 'P1', name: 'Олена Коваленко', role: 'operator' });
+    f.tick(60); f.ctl.pulse(1, 30, 50);
+    f.ok(f.ctl.post());
+    const lastPulse = f.t;
+    f.tick(130);
+    assert.equal(f.ok(f.ctl.post()).events, 1);
+    const sensorStop = f.events()[1];
+    assert.equal(f.ok(f.call('bootstrap')).status.L1.need_reason, true);
+    f.tick(20);
+    const tok = f.ok(f.call('login', { staff_id: 'P1' })).token;
+    const req = { id: 'ev-manual-1', line_id: 'L1', state: 'stop', ts: iso(f.t), reason: 'Немає сировини / тари', note: 'кришки', staff_id: 'P1', op_token: tok };
+    const r = f.ok(f.call('event', req));
+    assert.equal(r.merged, true); assert.equal(r.event.id, sensorStop.id); assert.equal(r.auth, 'none');
+    assert.equal(r.status.reason, 'Немає сировини / тари'); assert.equal(r.status.need_reason, false);
+    assert.equal(iso(r.status.since), iso(lastPulse), 'початок простою — за датчиком');
+    let evs = f.events();
+    assert.equal(evs.length, 2, 'нової події немає');
+    assert.equal(evs[1].reason, 'Немає сировини / тари'); assert.equal(evs[1].note, 'кришки');
+    assert.equal(evs[1].reason_by, 'Олена Коваленко'); assert.equal(evs[1].reason_auth, 'none'); assert.equal(evs[1].auth, 'sensor');
+    // повтор із черги планшета — без змін і без нової події
+    const again = f.ok(f.call('event', req));
+    assert.equal(again.duplicate, true); assert.equal(again.merged, true);
+    assert.equal(f.events().length, 2);
+    // інша причина пізніше — це вже окремий запис людини (як і раніше для «Простій» → «Простій»)
+    f.tick(60);
+    f.ok(f.call('event', { line_id: 'L1', state: 'stop', ts: iso(f.t), reason: 'Перерва', staff_id: 'P1', op_token: tok }));
+    evs = f.events();
+    assert.equal(evs.length, 3); assert.equal(evs[2].reason, 'Перерва'); assert.equal(evs[2].auth, 'none');
+    assert.equal(evs[1].reason, 'Немає сировини / тари');
+    // «Простій» без причини подію датчика не чіпає
+    const g = running();
+    g.tick(60); g.ctl.pulse(1, 30, 50); g.ok(g.ctl.post());
+    g.tick(130); g.ok(g.ctl.post());
+    g.tick(10); g.ev('stop');
+    assert.equal(g.events().length, 3);
+    assert.equal(g.events()[1].reason, '');
   });
 
   test('контролер був без звʼязку: запуск і зупинка за цей час відновлюються одним повідомленням', () => {
@@ -594,10 +683,12 @@ describe('датчики: причина простою (event_reason)', () => {
   test('причину простою від датчика вказує людина: час і стан події не змінюються, уже вказану причину не замінити', () => {
     const f = running();
     f.save('staff', { id: 'P1', name: 'Олена Коваленко', role: 'operator' });
+    f.tick(60); f.ctl.pulse(1, 20, 40); f.ok(f.ctl.post());
     f.tick(130); f.ok(f.ctl.post());
     const stop = f.events()[1];
     const st0 = f.ok(f.call('bootstrap')).status.L1;
     assert.equal(st0.state, 'stop'); assert.equal(st0.reason, ''); assert.equal(st0.event_id, stop.id);
+    assert.equal(st0.need_reason, true); assert.equal(st0.auth, 'sensor');
     f.fail(f.call('event_reason', { reason: 'Перерва' }), 'BAD_REQUEST');
     f.fail(f.call('event_reason', { event_id: stop.id, ts: iso(stop.ts), reason: ' ' }), 'BAD_REQUEST');
     f.fail(f.call('event_reason', { event_id: 'нема', reason: 'Перерва' }), 'NOT_FOUND');
@@ -606,7 +697,8 @@ describe('датчики: причина простою (event_reason)', () => {
     const tok = f.ok(f.call('login', { staff_id: 'P1' })).token;
     const r = f.ok(f.call('event_reason', { event_id: stop.id, ts: iso(stop.ts), reason: 'Немає сировини / тари', note: 'чекаємо кришки', staff_id: 'P1', op_token: tok }));
     assert.equal(r.event.reason, 'Немає сировини / тари');
-    assert.equal(r.status.reason, 'Немає сировини / тари');
+    assert.equal(r.status.reason, 'Немає сировини / тари'); assert.equal(r.status.need_reason, false);
+    assert.equal(r.auth, 'none', 'як підтверджено особу того, хто вказав причину');
     const saved = f.events()[1];
     assert.equal(saved.reason, 'Немає сировини / тари'); assert.equal(saved.note, 'чекаємо кришки');
     assert.equal(saved.reason_by, 'Олена Коваленко'); assert.equal(saved.reason_auth, 'none');
@@ -622,6 +714,7 @@ describe('датчики: причина простою (event_reason)', () => {
 
   test('без входу причина приймається з позначкою «Не підтверджено»; працює і в пакеті, і для ручного простою без причини', () => {
     const f = running();
+    f.tick(60); f.ctl.pulse(1, 20, 40); f.ok(f.ctl.post());
     f.tick(130); f.ok(f.ctl.post());
     const stop = f.events()[1];
     const b = f.ok(f.call('batch', { ops: [{ op_id: 'a', action: 'event_reason', event_id: stop.id, ts: iso(stop.ts), reason: 'Очікування', operator: 'Хтось' }] }));
@@ -738,6 +831,7 @@ describe('сервер: контролер через HTTP', () => {
     assert.equal(evs[1]['Оператор'], 'Олена');
     const boot = P.ok(P.call('bootstrap'));
     assert.equal(boot.status.L1.state, 'stop'); assert.equal(boot.status.L1.reason, '');
+    assert.equal(boot.status.L1.need_reason, true); assert.equal(boot.status.L1.auth, 'sensor');
     assert.equal(boot.sensors.L1.online, true); assert.equal(boot.sensors.L1.today, 45);
     assert.equal(boot.devices, undefined);
     P.ok(P.call('event_reason', { event_id: boot.status.L1.event_id, ts: boot.status.L1.since, reason: 'Перерва', operator: 'Олена' }));

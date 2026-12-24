@@ -405,3 +405,9 @@ button.op-hday:hover{background:var(--hover)}
   .op-acts-grid .bigbtn{gap:12px;padding:12px 14px}
   .op-acts-grid .bigbtn .bb-ic{flex-basis:40px;height:40px}
 }
+
+/* ---- датчик лінії: простій без причини ---- */
+button.op-rec.need-reason{width:100%;text-align:left;font:inherit;color:inherit;background:var(--bad-soft)}
+button.op-rec.need-reason:hover{background:var(--bad-soft);filter:brightness(1.06)}
+.op-st-out dd{font-variant-numeric:tabular-nums}
+

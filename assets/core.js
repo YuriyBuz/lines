@@ -24,6 +24,9 @@ var LinesCore = (function () {
   var SENSOR_MAX_DELTA = 1000000;        // більше імпульсів за одне повідомлення — збій лічильника, не продукція
   var SENSOR_STRONG_COUNT = 10;          // запуск не з «Простою» (з «Не працює», налаштування, ремонту, ТО, миття):
   var SENSOR_STRONG_SEC = 60;            // … не менше стількох імпульсів і стільки секунд стабільного потоку
+  var SENSOR_GRACE_SEC = 60;             // імпульси одразу після зміни стану — «хвіст» продукції на транспортері, а не запуск
+  var SENSOR_NOFLOW_REASON = 'Немає продукції після запуску';   // причина простою, який датчик фіксує сам (див. sensorStep)
+  var SENSOR_WHO = 'Датчик';
   var PIN_RE = /^\d{4,8}$/;
   var DEMO_SECRET = 'lines-demo-secret';   // типовий секрет (демо, тести); справжній передає хост — env.secret
 
@@ -1585,7 +1588,9 @@ var LinesCore = (function () {
         last_check: lastCheck ? { id: lastCheck.id, ts: lastCheck.ts, occasion: lastCheck.occasion, result: lastCheck.result } : null,
         start_check_valid: valid,
         long_run: !!(st !== 'off' && workSince && (t - workSince.getTime()) / HOUR >= S.long_run_hours),
-        work_since: workSince, ran_since_off: ran, start_uncovered: uncovered
+        work_since: workSince, ran_since_off: ran, start_uncovered: uncovered,
+        // хто зафіксував чинний стан (sensor — датчик) і чи чекає простій на причину від людини
+        auth: last ? last.auth : '', need_reason: !!(last && st === 'stop' && !last.reason)
       };
     }
     /* подія запуску поточної роботи (перше «Працює» після останнього переходу з «Не працює») або null */
@@ -2627,12 +2632,34 @@ var LinesCore = (function () {
         if (!dup.void && dup.line_id === line.id) repairDup(line, dup);
         return { ok: true, event: dup, status: statusFor(line.id, now), duplicate: true };
       }
+      // «Простій» від людини, коли лінію вже зупинив датчик, а причини ще немає, — це той самий простій: причина
+      // дописується до події датчика (початок простою — за датчиком), нової події не створюємо
+      if (auth === undefined && state === 'stop' && line.cur_state === 'stop' && line.cur_event && line.cur_since &&
+          ts.getTime() >= line.cur_since.getTime()) {
+        var cur = findLog('events', line.cur_event, line.cur_since), rsn = txt(p.reason, 300);
+        if (cur && !cur.void && cur.auth === 'sensor' && cur.state === 'stop' && rsn) {
+          var who = whoName(p);
+          if (!cur.reason) {
+            var mp = { id: cur.id, reason: rsn, reason_by: who, reason_auth: authOf(p, ts) }, mnote = txt(p.note, 2000);
+            if (mnote && !cur.note) mp.note = mnote;
+            patchRows('events', [mp]);
+            assign(cur, mp);
+            return { ok: true, event: cur, status: statusFor(line.id, now), merged: true, auth: mp.reason_auth };
+          }
+          // повтор того самого запису (черга планшета)
+          if (cur.reason === rsn && cur.reason_by === who && cur.reason_auth !== 'sensor') {
+            return { ok: true, event: cur, status: statusFor(line.id, now), merged: true, duplicate: true, auth: cur.reason_auth };
+          }
+        }
+      }
       var ev = blank('events');
       assign(ev, {
         id: id, ts: ts, line_id: line.id, state: state, reason: txt(p.reason, 300), product: txt(p.product, 200),
         operator: whoName(p), staff_id: refId(p.staff_id), note: txt(p.note, 2000), ref_id: refId(p.ref_id),
         device: dev(ctx, p), created: now, auth: auth === undefined ? authOf(p, ts) : auth, 'void': false
       });
+      // причину простою, який датчик пояснює сам, «вказав» датчик
+      if (auth === 'sensor' && ev.reason) { ev.reason_by = SENSOR_WHO; ev.reason_auth = 'sensor'; }
       var fast = !line.cur_since || ts.getTime() >= line.cur_since.getTime();
       var prev = null, anchor = null, after = [], list = null, idx = -1, ran = false, oldFn = null;
       if (fast) {
@@ -3127,8 +3154,8 @@ var LinesCore = (function () {
       for (var k in nx) if (has(nx, k) && !sameVal(nx[k], row[k])) { p[k] = nx[k]; n++; }
       return n ? p : null;
     }
-    function sensorEvent(line, d, s, state, tsMs) {
-      return addEventI({ line_id: line.id, state: state, ts: new Date(tsMs), device: sensorDev(d, s) }, {}, 'sensor');
+    function sensorEvent(line, d, s, state, tsMs, reason) {
+      return addEventI({ line_id: line.id, state: state, ts: new Date(tsMs), device: sensorDev(d, s), reason: reason || '' }, {}, 'sensor');
     }
     /* один датчик, одне повідомлення контролера: приріст імпульсів → стан лінії → година й доба випуску.
        x — канал {n, idle, first, gaps, gap_s, blk}; prevSeen — коли оброблено попереднє повідомлення контролера (мс);
@@ -3171,8 +3198,11 @@ var LinesCore = (function () {
         if (st !== 'run') {
           // стан змінили вручну після початку потоку — відлік потоку заново
           if (pend > 0 && (pendSince === null || pendSince < since)) { pend = 0; pendSince = null; }
-          // імпульси до початку чинного стану (напр. до ручного «Простою») запуску не підтверджують
-          if (delta > 0 && lastPulse > since) {
+          // імпульси до початку чинного стану й одразу після нього (людина натиснула «Простій» чи «Завершити», а з
+          // транспортера ще сходить кілька виробів) запуску не підтверджують. Простій, який зафіксував сам датчик,
+          // починається з останнього імпульсу, тож для нього ця пауза вже минула
+          var graceEnd = since + Math.min(stopMs, SENSOR_GRACE_SEC * 1000);
+          if (delta > 0 && lastPulse > graceEnd) {
             if (!pend) pendSince = Math.max(firstPulse, since, minTs);
             pend += delta;
           }
@@ -3188,9 +3218,12 @@ var LinesCore = (function () {
           }
         } else { pend = 0; pendSince = null; }
         if (st === 'run') {
-          // продукції немає довше порога: простій почався з останнього імпульсу (або з початку «Працює», якщо імпульсів не було)
-          var ref = Math.max(lastPulse === null ? -Infinity : lastPulse, since, minTs);
-          if (t - ref >= stopMs) { sensorEvent(line, d, s, 'stop', ref); events++; st = 'stop'; }
+          // продукції немає довше порога: простій почався з останнього імпульсу. Якщо після «Працює» (його натиснула
+          // людина) продукції не було зовсім — простій триває з того самого моменту, і причину датчик називає сам:
+          // людину про неї не питаємо
+          var noFlow = lastPulse === null || lastPulse < since;
+          var ref = Math.max(noFlow ? -Infinity : lastPulse, since, minTs);
+          if (t - ref >= stopMs) { sensorEvent(line, d, s, 'stop', ref, noFlow ? SENSOR_NOFLOW_REASON : ''); events++; st = 'stop'; }
         }
         // мікрозупинка — пауза, що почалася й закінчилася в «Працює»; паузу, яка стала простоєм, двічі не рахуємо
         if (!(wasRun && st === 'run' && !events)) { dGaps = 0; dGapS = 0; }
@@ -3341,14 +3374,14 @@ var LinesCore = (function () {
       if (ev.state !== 'stop') throw bad('Причину вказують лише для простою');
       var now = nowD();
       if (ev.reason) {
-        if (ev.reason === reason) return { ok: true, event: ev, status: statusFor(ev.line_id, now), duplicate: true };
+        if (ev.reason === reason) return { ok: true, event: ev, status: statusFor(ev.line_id, now), duplicate: true, auth: ev.reason_auth || ev.auth };
         throw bad('Причину цього простою вже вказано: «' + ev.reason + '»');
       }
       var patch = { id: ev.id, reason: reason, reason_by: whoName(p), reason_auth: authOf(p, now) }, note = txt(p.note, 2000);
       if (note && !ev.note) patch.note = note;
       patchRows('events', [patch]);
       assign(ev, patch);
-      return { ok: true, event: ev, status: statusFor(ev.line_id, now) };
+      return { ok: true, event: ev, status: statusFor(ev.line_id, now), auth: patch.reason_auth };
     }
 
     /* ---------- ADMIN ---------- */

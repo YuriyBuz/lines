@@ -63,6 +63,26 @@ var App = (function () {
     });
   }
   function lineStatus(lineId) { return Api.lineStatus(lineId, state); }
+  /* датчик лінії (лічильник продукції) зі стану bootstrap або null; «на звʼязку» перераховується за часом планшета:
+     дані bootstrap можуть бути давні (планшет офлайн) */
+  function sensor(lineId) {
+    var x = state && state.sensors && state.sensors[lineId];
+    if (!x) return null;
+    var s = assign({}, x), S = state.settings || {};
+    var seen = tms(s.seen), lim = (S.sensor_offline_min || 12) * 60000;
+    if (s.online && (isNaN(seen) || now().getTime() - seen > lim)) { s.online = false; s.rate = null; s.blocked = false; s.pending = false; }
+    // «сьогодні» і «за годину» — за добою й годиною сервера на мить bootstrap; після півночі без оновлення — уже не сьогодні
+    var asOf = tms(state.now);
+    if (!isNaN(asOf) && fmt.dayKey(new Date(asOf)) !== fmt.dayKey(now())) { s.today = 0; s.hour = 0; }
+    return s;
+  }
+  /* короткий текст лічильника: «1 240 шт · 38 шт/хв» */
+  function sensorText(sn) {
+    if (!sn) return '';
+    var u = sn.unit_label || 'шт', t = fmt.num(sn.today || 0, 0) + ' ' + u;
+    if (sn.online && sn.rate > 0) t += ' · ' + fmt.num(sn.rate, sn.rate < 10 ? 1 : 0) + ' ' + u + '/хв';
+    return t;
+  }
   function dueFor(lineId) { return Api.dueFor(lineId, state); }
   function now() { return Api.now(); }
   /* години роботи сьогодні (день заводу) з урахуванням часу після bootstrap (для живого відображення).
@@ -868,6 +888,8 @@ var App = (function () {
         return { title: 'Чек-лист: ' + UI.label('occasion', p.occasion) + (p.then_event && p.then_event.state ? ' → ' + UI.stateLabel(p.then_event.state) : ''), sub: where };
       case 'work':
         return { title: 'Робота: ' + (p.title || UI.label('work_type', p.work_type)), sub: where };
+      case 'event_reason':
+        return { title: 'Причина простою: ' + (p.reason || ''), sub: where };
       case 'reading': {
         var mt = meter(p.meter_id), ml = mt ? line(mt.line_id) : null;
         return { title: 'Показник: ' + (mt ? mt.name : p.meter_id) + ' = ' + fmt.num(UI.num(p.value), 2) + (mt && mt.unit_label ? ' ' + mt.unit_label : ''), sub: where || (ml ? ml.name : '') };
@@ -1059,6 +1081,9 @@ var App = (function () {
         (lc.result ? '<span class="res r-' + esc(lc.result) + '">' + esc(UI.label('check_result', lc.result).toLowerCase()) + '</span>' : '<span class="dim">надсилається</span>') + '</dd>';
     }
     if (s.pending) badges.push(UI.badge('очікує синхронізації', 'info', { icon: 'refresh' }));
+    var sn = sensor(l.id);
+    if (s.need_reason) badges.push(UI.badge('вкажіть причину простою', 'bad', { icon: 'pause' }));
+    if (sn && !sn.online) badges.push(UI.badge('датчик не на зв’язку', 'soon', { icon: 'cloudOff' }));
     var reason = (s.state === 'stop' || s.state === 'repair' || s.state === 'maint' || s.state === 'setup') ? [s.reason, s.note].filter(Boolean).join(' — ') : '';
     var today = liveTodayHours(s);
     return '<a class="ltile st-' + esc(s.state) + (s.pending ? ' is-pending' : '') + '" href="#/line/' + encodeURIComponent(l.id) + '" data-line="' + esc(l.id) + '">' +
@@ -1071,6 +1096,7 @@ var App = (function () {
       '<dt>Продукт</dt>' + (s.product ? '<dd>' + esc(s.product) + '</dd>' : '<dd class="none">—</dd>') +
       '<dt>Оператор</dt>' + (s.operator ? '<dd>' + esc(s.operator) + '</dd>' : '<dd class="none">—</dd>') +
       '<dt>Сьогодні</dt><dd>' + (today > 0.004 ? esc(fmt.hm(today)) + ' роботи' : '<span class="dim">не працювала</span>') + '</dd>' +
+      (sn ? '<dt>Випуск</dt><dd class="lt-out">' + esc(sensorText(sn)) + '</dd>' : '') +
       '<dt>Чек-лист</dt>' + chk +
       '</dl>' + (badges.length ? '<div class="badges">' + badges.join('') + '</div>' : '') + '</a>';
   }
@@ -1591,6 +1617,7 @@ var App = (function () {
     lines: lines, unitsOf: unitsOf, itemsFor: itemsFor, metersOf: metersOf, rulesOf: rulesOf, staffFor: staffFor,
     /* стан */
     lineStatus: lineStatus, dueFor: dueFor, now: now, liveTodayHours: liveTodayHours, checkMissing: checkMissing,
+    sensor: sensor, sensorText: sensorText,
     /* люди */
     operator: operator, requireOperator: requireOperator, chooseOperator: chooseOperator, signOut: signOut,
     sessionLevel: sessionLevel, confirmPin: confirmPin,

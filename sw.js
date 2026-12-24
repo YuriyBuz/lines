@@ -12,7 +12,7 @@
    ===================================================================== */
 'use strict';
 
-var VERSION = 'v4';
+var VERSION = 'v5';
 var PREFIX = 'fl-lines-';
 var SHELL = PREFIX + 'shell-' + VERSION;
 var FONTS = PREFIX + 'fonts-v1';
@@ -21,16 +21,16 @@ var SHELL_FILES = [
   './',
   './index.html',
   './manifest.webmanifest',
-  './assets/styles.css?v=4',
-  './assets/operator.css?v=4',
-  './assets/manager.css?v=4',
-  './assets/core.js?v=4',
-  './assets/local-store.js?v=4',
-  './assets/api.js?v=4',
-  './assets/ui.js?v=4',
-  './assets/app.js?v=4',
-  './assets/operator.js?v=4',
-  './assets/manager.js?v=4',
+  './assets/styles.css?v=5',
+  './assets/operator.css?v=5',
+  './assets/manager.css?v=5',
+  './assets/core.js?v=5',
+  './assets/local-store.js?v=5',
+  './assets/api.js?v=5',
+  './assets/ui.js?v=5',
+  './assets/app.js?v=5',
+  './assets/operator.js?v=5',
+  './assets/manager.js?v=5',
   './assets/icons/icon.svg',
   './assets/icons/favicon-32.png',
   './assets/icons/icon-192.png',

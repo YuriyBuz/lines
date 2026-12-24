@@ -23,7 +23,7 @@ var Api = (function () {
     adminIdleMs: 15 * 60000,      // сеанс керівника завершується сам після стількох мс без дій у вкладці (0 — ніколи)
     lockedRetries: 2, lockedRetryMs: 1500 };   // повтори запиту з PIN, який сервер не виконав (LOCKED)
   var ACT = LinesCore.ACTIONS;
-  var QUEUEABLE = { event: 1, checklist: 1, work: 1, reading: 1 };
+  var QUEUEABLE = { event: 1, checklist: 1, work: 1, reading: 1, event_reason: 1 };
   var PERMANENT = { BAD_REQUEST: 1, NOT_FOUND: 1, UNKNOWN_ACTION: 1, ADMIN_REQUIRED: 1 };
   var MSG = {
     NETWORK: 'Немає зв’язку з сервером',
@@ -524,7 +524,7 @@ var Api = (function () {
   var again = 0;            // запит на надсилання під час активного: 1 — звичайний, 2 — негайний (force)
   var recentAcks = [];
 
-  /* Api.write(action, params, {wait, as}) — дія оператора (event | checklist | work | reading) через чергу.
+  /* Api.write(action, params, {wait, as}) — дія оператора (event | checklist | work | reading | event_reason) через чергу.
      as: 'manager' — запис із розділу «Керівництво»: особу підтверджує сеанс керівника (див. stampIdentity).
      Задає id та ts (з поправкою годинника), якщо їх немає. → Promise:
        {ok:true, queued:false, op, data}  — сервер підтвердив (data — відповідь дії; data.duplicate — повтор);
@@ -583,8 +583,10 @@ var Api = (function () {
   /* як сервер підтвердив особу в записі (відповідь дії: event | check | work | reading з полем auth) */
   function ackAuth(d) {
     if (!d || typeof d !== 'object') return '';
+    // причина простою (event_reason) і «Простій», дописаний до події датчика: запис лишається «Датчик», а як
+    // підтверджено особу людини — окремим полем відповіді
     var r = d.check || d.work || d.event || d.reading;
-    return String((r && r.auth) || d.auth || '');
+    return String(d.auth || (r && r.auth) || '');
   }
   /* сервер позначив запис «не підтверджено», хоча з ним ішов токен чинного сеансу: токен більше не діє (ключ
      підпису змінено, людину прибрали) — сеанс лишається, але просить увійти ще раз (подія 'operator' {relogin}).
@@ -909,6 +911,8 @@ var Api = (function () {
     s.reason = e.reason || '';
     s.note = e.note || '';
     s.event_id = e.id || s.event_id;
+    s.auth = '';
+    s.need_reason = false;
     var isStart = e.state === 'run' && !ctx.ran;
     if (isStart && ctx.requireStart && !s.start_check_valid) s.flag = 'no_checklist';
     else s.flag = e.forced ? 'forced' : '';
@@ -939,7 +943,7 @@ var Api = (function () {
     var base = b && b.status && b.status[lineId];
     var s = base ? clone(base) : { line_id: lineId, state: 'off', since: null, product: '', operator: '', staff_id: '', event_id: '', reason: '', note: '', flag: '',
       cum_h: 0, starts: 0, today_h: 0, last_check: null, start_check_valid: false, long_run: false, work_since: null,
-      ran_since_off: false, start_uncovered: false };
+      ran_since_off: false, start_uncovered: false, auth: '', need_reason: false };
     s.as_of = b ? b.now : null;
     s.pending = 0;
     var ctx = { ran: ranSinceOff(s), requireStart: !(b && b.settings && b.settings.require_start_checklist === false) };
@@ -957,6 +961,13 @@ var Api = (function () {
         if (te && te.state) {
           applyEvent(s, { id: te.id, ts: te.ts || p.ts, state: te.state, product: te.product || p.product, operator: p.operator,
             staff_id: p.staff_id, reason: te.reason, note: te.note, forced: !!p.forced }, ctx);
+        }
+      } else if (op.action === 'event_reason') {
+        // причина простою, який зафіксував датчик: стан і час не змінюються
+        s.pending++;
+        if (p.event_id && p.event_id === s.event_id) {
+          if (!s.reason) { s.reason = p.reason || ''; if (p.note && !s.note) s.note = p.note; }
+          s.need_reason = false;
         }
       }
     });

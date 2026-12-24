@@ -82,7 +82,7 @@ var Operator = (function () {
   }
   /* позначка підтвердження особи в записі (поле auth): замок — вхід із PIN; коротка позначка — усе, що не PIN;
      старі записи (поле порожнє) — нічого. o.full — повний текст (вікна деталей) */
-  var AUTH_SHORT = { none: 'без PIN', offline: 'офлайн', unverified: 'не підтверджено', unknown: 'немає в списку' };
+  var AUTH_SHORT = { none: 'без PIN', offline: 'офлайн', unverified: 'не підтверджено', unknown: 'немає в списку', sensor: 'датчик' };
   var AUTH_TONE = { none: 'muted', offline: 'warn', unverified: 'warn', unknown: 'bad' };
   function authBadge(auth, o) {
     auth = String(auth || '');
@@ -298,9 +298,15 @@ var Operator = (function () {
       var dur = r.void ? '' : fmt.duration((x.end || nowMs()) - x.ts);
       var sub = [r.reason, r.note, r.product, r.operator].filter(Boolean).join(' · ');
       var fl = r.flag ? UI.badge(UI.label('flag', r.flag), r.flag === 'forced' ? 'soon' : 'bad') : '';
-      return '<div class="op-rec k-event' + v + '">' + time + '<span class="op-rec-ic st-' + esc(r.state) + '">' + icon(UI.STATE_ICON[r.state] || 'dot', 20) + '</span>' +
+      // простій без причини (його зафіксував датчик): причину можна вказати й пізніше — прямо із запису
+      var ask = r.state === 'stop' && !r.reason && !r.void && !reasonQueued(r.line_id, r.id);
+      if (ask) recIdx['reason:' + r.id] = r;
+      var etag = ask ? 'button type="button"' : 'div';
+      return '<' + etag + ' class="op-rec k-event' + v + (ask ? ' need-reason' : '') + '"' + (ask ? ' data-rec="reason" data-id="' + esc(r.id) + '"' : '') + '>' + time +
+        '<span class="op-rec-ic st-' + esc(r.state) + '">' + icon(UI.STATE_ICON[r.state] || 'dot', 20) + '</span>' +
         '<span class="op-rec-main"><b>' + esc(UI.stateLabel(r.state)) + '</b>' + (sub ? '<small>' + esc(sub) + '</small>' : '') + '</span>' +
-        '<span class="op-rec-end">' + fl + vb + (dur ? '<span class="op-rec-dur">' + esc(dur) + (x.end ? '' : ' · триває') + '</span>' : '') + '</span></div>';
+        '<span class="op-rec-end">' + fl + vb + (ask ? UI.badge('вказати причину', 'bad') : '') +
+        (dur ? '<span class="op-rec-dur">' + esc(dur) + (x.end ? '' : ' · триває') + '</span>' : '') + (ask ? icon('next', 20, 'op-chev') : '') + '</span></' + (ask ? 'button' : 'div') + '>';
     }
     if (x.k === 'check') {
       recIdx['check:' + r.id] = r;
@@ -345,7 +351,15 @@ var Operator = (function () {
       if (k === 'check') { var c = recIdx['check:' + id]; showCheck(id, c && c.ts, c); }
       else if (k === 'work') { var w = recIdx['work:' + id]; if (w) showWork(w); }
       else if (k === 'pcheck') { var op = recIdx['pcheck:' + id]; if (op) showPendingCheck(op); }
+      else if (k === 'reason') {
+        var ev = recIdx['reason:' + id], ln = ev && App.line(ev.line_id);
+        if (ln) withOp(ln.id, function (who) { return reasonDialog(ln, { event_id: ev.id, ts: ev.ts }, who); });
+      }
     });
+  }
+  /* причина цього простою вже в черзі планшета */
+  function reasonQueued(lineId, eventId) {
+    return Api.pendingFor(lineId).some(function (op) { return op.action === 'event_reason' && op.params && op.params.event_id === eventId; });
   }
 
   /* =====================================================================
@@ -401,6 +415,8 @@ var Operator = (function () {
     var st = s.state || 'off';
     var since = s.since ? UI.toDate(s.since) : null;
     var sinceTxt = since ? 'з ' + fmt.time(since) + (fmt.dayKey(since) !== todayKey() ? ' · ' + fmt.dateShort(since) : '') : 'ще не запускалася';
+    var sn = App.sensor(l.id);
+    if (since && s.auth === 'sensor') sinceTxt += ' · за датчиком';
     var reason = (st !== 'run' && st !== 'off') ? [s.reason, s.note].filter(Boolean).join(' — ') : '';
     var today = App.liveTodayHours(s);
     var lc = s.last_check;
@@ -415,6 +431,17 @@ var Operator = (function () {
     } else if (inWork && (s.flag === 'forced' || lastStartFailed(s))) {
       warn += '<div class="op-warn soon">' + icon('alert', 22) + '<span>' + (s.flag === 'forced' ? 'Лінію запущено попри зауваження в чек-листі.' :
         'Чек-лист запуску <b>не пройдено</b> — лінія працює попри зауваження в критичних пунктах.') + '</span></div>';
+    }
+    if (s.need_reason) {
+      warn += '<div class="op-warn bad op-need-reason">' + icon('pause', 22) + '<span>' + (s.auth === 'sensor' ? 'Датчик зафіксував зупинку' : 'Простій') +
+        (since ? ' о ' + esc(fmt.time(since)) : '') + '. <b>Вкажіть причину простою</b> — без неї простій лишиться в звіті як «без причини».</span></div>';
+    }
+    if (sn && !sn.online) {
+      var seenAt = sn.seen ? UI.toDate(sn.seen) : null;
+      warn += '<div class="op-warn soon op-sensor-off">' + icon('cloudOff', 22) + '<span>Датчик лінії не на зв’язку' + (seenAt ? ' з ' + esc(fmt.time(seenAt)) : '') +
+        '. Стан лінії поки змінюйте кнопками — як завжди; лічильник продукції дорахує, коли зв’язок повернеться.</span></div>';
+    } else if (sn && sn.blocked && st !== 'run') {
+      warn += '<div class="op-warn info">' + icon('info', 22) + '<span>Промінь датчика перекрито. Якщо лінія насправді працює — перевірте, чи немає затору біля датчика.</span></div>';
     }
     if (s.long_run) {
       warn += '<div class="op-warn soon">' + icon('clock', 22) + '<span>Лінія працює понад ' + esc(fmt.num(S().long_run_hours || 16)) +
@@ -437,6 +464,7 @@ var Operator = (function () {
       '<div><dt>Продукт</dt><dd>' + (s.product ? esc(s.product) : '<span class="dim">—</span>') + '</dd></div>' +
       '<div><dt>Оператор</dt><dd>' + (s.operator ? esc(s.operator) : '<span class="dim">—</span>') + '</dd></div>' +
       '<div><dt>Сьогодні в роботі</dt><dd>' + (today > 0.004 ? esc(fmt.hm(today)) : '<span class="dim">не працювала</span>') + '</dd></div>' +
+      (sn ? '<div class="op-st-out"><dt>Випуск сьогодні</dt><dd>' + esc(App.sensorText(sn)) + '</dd></div>' : '') +
       '<div><dt>Останній чек-лист</dt><dd>' + lcTxt + '</dd></div>' +
       '</dl>' + (warn ? '<div class="op-warns">' + warn + '</div>' : '') + '</section>';
   }
@@ -455,6 +483,7 @@ var Operator = (function () {
         break;
       case 'stop':
         A = [act('resume', 'Відновити роботу', s.reason ? 'Після простою: ' + s.reason : 'Лінія знову працює', 'play', 'run', true), CH, REP, END];
+        if (s.need_reason) A.unshift(act('stop-reason', 'Вказати причину простою', 'Чому лінія зупинилася', 'pause', 'stop', true));
         break;
       case 'setup':
         A = [act('setup-done', 'Налаштування завершено', 'Чек-лист і запуск лінії', 'check', 'setup', true), REP];
@@ -588,6 +617,9 @@ var Operator = (function () {
         withOp(lineId, function (op) { writeEvent(lineId, op, { state: 'run' }); savedToast('Роботу відновлено'); });
         break;
       case 'stop': withOp(lineId, function (op) { return stopDialog(l, op); }); break;
+      case 'stop-reason':
+        if (s.event_id) withOp(lineId, function (op) { return reasonDialog(l, { event_id: s.event_id, ts: s.since }, op); });
+        break;
       case 'repair': withOp(lineId, function (op) { return repairDialog(l, op); }); break;
       case 'setup': withOp(lineId, function (op) { return setupDialog(l, s, op, 'setup'); }); break;
       case 'changeover': withOp(lineId, function (op) { return setupDialog(l, s, op, 'changeover'); }); break;
@@ -639,6 +671,32 @@ var Operator = (function () {
       if (!v) return;
       writeEvent(l.id, op, { state: 'stop', reason: v.reason, note: v.note });
       savedToast('Простій зафіксовано: ' + v.reason);
+    });
+  }
+  /* причина простою, який уже записано без причини (його зафіксував датчик); ev: {event_id, ts} */
+  function reasonDialog(l, ev, op) {
+    var list = Array.isArray(S().stop_reasons) && S().stop_reasons.length ? S().stop_reasons : DEF_REASONS;
+    var at = ev.ts ? UI.toDate(ev.ts) : null;
+    return formModal({
+      title: 'Причина простою', cls: 'op-dlg-stop', focus: '.op-reasons .chip',
+      intro: 'Чому зупинилася <b>' + esc(l.name) + '</b>' + (at ? ' о ' + esc(fmt.time(at)) : '') + '?',
+      html: UI.field.chips({ name: 'reason', label: 'Причина', required: true, options: list.map(function (r) { return { value: r, label: r }; }), className: 'op-reasons' }) +
+        UI.field.textarea({ name: 'note', label: 'Примітка', rows: 2, maxLength: 500, placeholder: 'Необов’язково: що саме сталося' }),
+      submit: { label: 'Зберегти причину', icon: 'check' },
+      validate: function (root) {
+        var v = UI.readForm(root), e = {};
+        if (!v.reason) e.reason = 'Оберіть причину простою';
+        else if (/^інше$/i.test(v.reason) && !v.note) e.note = 'Для «Інше» коротко опишіть причину';
+        return UI.setErrors(root, e) ? null : v;
+      }
+    }).then(function (v) {
+      if (!v) return;
+      UI.armTapGuard();
+      var p = { line_id: l.id, event_id: ev.event_id, ts: UI.toDate(ev.ts).toISOString(), reason: v.reason, note: v.note || undefined };
+      var o = opFields(op);
+      Object.keys(o).forEach(function (k) { p[k] = o[k]; });
+      write('event_reason', p);
+      savedToast('Причину простою збережено: ' + v.reason);
     });
   }
   function unitChips(l, value) {
