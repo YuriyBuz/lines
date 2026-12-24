@@ -84,7 +84,7 @@ export class VirtualController {
       return { ok: false, error: 'NETWORK', message: String(e && e.message || e) };
     }
     // сервер прийняв дані — «перший імпульс» наступного повідомлення рахується заново
-    if (r && r.ok && !r.dup && !r.skipped) this.ch.forEach((x) => { x.first = null; });
+    if (r && r.ok && !r.dup && !r.skipped && !r.failed) this.ch.forEach((x) => { x.first = null; });
     return r;
   }
 }

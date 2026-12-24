@@ -16,3 +16,11 @@ if [ ! -f "$AJ" ]; then
 fi
 "${CXX:-g++}" -std=c++20 -O1 -I stubs -I .deps -I .. test_lines.cpp -o .deps/test_lines
 ./.deps/test_lines
+# Ланцюжок «прошивка → сервер»: та сама логіка надсилає повідомлення справжньому Server.gs в емуляторі
+# (tools/dev-server.mjs) і перевіряється, що саме сервер записав. Потрібен Node.js 20+.
+"${CXX:-g++}" -std=c++20 -O1 -I stubs -I .deps -I .. chain.cpp -o .deps/chain
+if command -v node >/dev/null 2>&1; then
+  node --test chain.test.mjs
+else
+  echo "Node.js не знайдено — перевірку «прошивка → сервер» пропущено" >&2
+fi

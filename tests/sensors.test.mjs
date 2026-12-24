@@ -62,7 +62,7 @@ function controller(f, key, id = 'A5', channels = 8) {
     request(extra = {}) { return { dev: c.id, key: c.key, v: 1, boot: c.boot, seq: ++c.seq, up: 100, rssi: -60, fw: 'test 1.0', ch: c.arrays(), ...extra }; },
     post(extra = {}) {
       const r = f.call('ingest', c.request(extra));
-      if (r.ok && !r.dup) c.ch.forEach((x) => { x.first = null; });
+      if (r.ok && !r.dup && !r.failed) c.ch.forEach((x) => { x.first = null; });
       return r;
     }
   };
@@ -642,6 +642,57 @@ describe('датчики: стан лінії', () => {
     f.tick(60); f.ctl.pulse(1, 30, 55);
     assert.equal(f.ok(f.ctl.post()).events, 0);
     assert.deepEqual(f.events().filter((e) => !e.void).map((e) => e.state), ['run']);
+  });
+
+  test('пауза почалася й закінчилася, поки звʼязку не було, а перед нею були ще не передані вироби: простоєм її не записати — час видно в мікрозупинках', () => {
+    const f = running();
+    f.tick(60); f.ctl.pulse(1, 30, 50);
+    f.ok(f.ctl.post());
+    // 6 хв без звʼязку: 30 с роботи, 4 хв паузи, 90 с роботи — контролер знає лише перший і останній виріб та паузу
+    f.tick(360); f.ctl.pulse(1, 60, 355).gap(1, 240);
+    assert.equal(f.ok(f.ctl.post()).events, 0);
+    assert.deepEqual(f.events().map((e) => e.state), ['run']);
+    const s = f.sensor();
+    assert.equal(s.h_pulses, 90); assert.equal(s.h_gaps, 1); assert.equal(s.h_gap_s, 240);
+    // контролер не може нарахувати пауз більше, ніж минуло часу
+    f.tick(60); f.ctl.pulse(1, 30, 55).gap(1, 5000);
+    f.ok(f.ctl.post());
+    assert.equal(f.sensor().h_gaps, 2); assert.equal(f.sensor().h_gap_s, 240 + 60);
+  });
+
+  test('відповідь сервера до контролера не дійшла (first лишився старим): де була пауза — невідомо, хибного простою немає', () => {
+    const f = running();
+    f.tick(60); f.ctl.pulse(1, 30, 50);
+    f.ok(f.call('ingest', f.ctl.request()));                   // сервер обробив, контролер відповіді не отримав
+    f.tick(110); f.ok(f.call('ingest', f.ctl.request()));      // 110 с тиші — ще не простій; відповідь знову загубилась
+    f.tick(100); f.ctl.pulse(1, 25, 60).gap(1, 150);
+    assert.equal(f.ok(f.ctl.post()).events, 0);
+    assert.deepEqual(f.events().map((e) => e.state), ['run']);
+    assert.equal(f.sensor().h_pulses, 55); assert.equal(f.sensor().h_gaps, 1); assert.equal(f.sensor().h_gap_s, 150);
+  });
+
+  test('сервер двічі поспіль не зміг обробити датчик (failed), а лінія працювала: контролер не обнуляє first — вироби враховано, хибного простою немає', () => {
+    const f = running();
+    f.tick(60); f.ctl.pulse(1, 30, 50);
+    f.ok(f.ctl.post());
+    // збій читання таблиці «Лінії» під час обробки датчика: інші датчики контролера оброблено б, цей — ні
+    const all = f.store.all.bind(f.store);
+    let broken = true;
+    f.store.all = (t) => { if (broken && t === 'lines') throw new Error('збій читання'); return all(t); };
+    for (let i = 0; i < 2; i++) {
+      f.tick(60); f.ctl.pulse(1, 30, 55);
+      const r = f.ok(f.ctl.post());
+      assert.equal(r.failed, 1); assert.equal(r.events, 0);
+      assert.notEqual(f.ctl.ch[0].first, null, 'first лишився на першому необробленому виробі');
+    }
+    assert.equal(f.sensor().h_pulses, 30, 'лічильники датчика не оновлено');
+    broken = false;
+    f.tick(60); f.ctl.pulse(1, 30, 55);
+    const r = f.ok(f.ctl.post());
+    assert.equal(r.failed, undefined); assert.equal(r.events, 0);
+    assert.deepEqual(f.events().map((e) => e.state), ['run'], 'від останнього відомого виробу минуло 3 хв, але вироби йшли весь час');
+    assert.equal(f.sensor().h_pulses, 120); assert.equal(f.sensor().total, 120);
+    assert.equal(f.ctl.ch[0].first, null);
   });
 
   test('датчик зупинив лінію, а людина невдовзі ставить «Ремонт» / «Миття» / завершує зміну — причина простою береться з цього стану', () => {

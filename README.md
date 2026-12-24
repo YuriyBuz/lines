@@ -992,7 +992,7 @@ cd lines
 npm test            # ядро і сервер (node --test)
 npm run test:e2e    # наскрізні тести в Chromium (потрібен Playwright; без нього тест пропускається)
 npm run test:all    # усе разом
-npm run test:firmware   # логіка прошивки контролера на комп'ютері (потрібен g++ або clang++)
+npm run test:firmware   # логіка прошивки контролера на комп'ютері, окремо і разом із сервером (потрібен g++ або clang++)
 npm run dev         # емулятор: http://localhost:8787/ · адреса …/exec · токен dev-token · PIN 1234
 ```
 

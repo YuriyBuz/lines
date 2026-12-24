@@ -354,6 +354,11 @@ static void t_inflight_and_ack() {
   run_s(6);
   c = post_chans();
   CHECK_EQ(c[1][2], 34ll);
+  // для якогось датчика обробка на сервері зірвалася (failed) — теж не скидаємо
+  lines::finish_post(200, R"({"ok":true,"t":5,"dev":"A5","events":0,"failed":1,"mg":[0,0,0,0,0,0,0,0]})");
+  run_s(6);
+  c = post_chans();
+  CHECK_EQ(c[1][2], 40ll);
   lines::finish_post(200, OK_BODY);               // нарешті оброблено
   run_s(6);
   c = post_chans();
