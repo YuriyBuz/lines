@@ -4319,8 +4319,15 @@ var LinesCore = (function () {
         else if (now.getTime() - syncAt.getTime() > 26 * HOUR) stale = 'Довідник персоналу не оновлювався з ' + K.fmtDT(syncAt);
         if (stale) stale += ' — зміни в довіднику (нові люди, звільнені, PIN) не діють. Перевірте доступ до таблиці довідника.';
       }
+      // датчики ліній: випуск за вчора і контролери, що перестали виходити на звʼязок (той, що ще жодного разу
+      // не підключався, — не порушення: шафу могли ще не змонтувати)
+      var outY = outputData(K.start(yKey), K.start(todayKey), lines), snBy = sensorsByLine(now, ids);
+      var devOff = tbl('devices').filter(function (dv) {
+        return dv.active && dv.seen && !sensorOnline(dv, now) &&
+          tbl('sensors').some(function (sn) { return sn.active && sn.device_id === dv.id && has(ids, sn.line_id); });
+      }).sort(bySort);
       var hasContent = dueItems.length > 0 || soonItems.length > 0 || failed.length > 0 || repairs > 0 || uncovered > 0 ||
-        longRuns > 0 || running.length > 0 || authN.unverified + authN.unknown > 0 || !!stale;
+        longRuns > 0 || running.length > 0 || authN.unverified + authN.unknown > 0 || !!stale || devOff.length > 0;
 
       var subject = 'Облік ліній — звіт за ' + K.fmtD(now);
       var html = '', text = subject + '\n' + S.company + '\n';
@@ -4354,6 +4361,29 @@ var LinesCore = (function () {
         var ct = 'Щоденні перевірки за вчора (' + K.fmtD(K.start(yKey)) + ')';
         html += h2(ct) + tableHtml(compRows);
         text += '\n' + ct.toUpperCase() + '\n' + compText.join('\n') + '\n';
+      }
+      var outHtml = [], outText = [];
+      lines.forEach(function (l) {
+        var o = outY[l.id];
+        if (!o) return;
+        var d0 = (comp[l.id] || [])[0], runH = d0 ? d0.run_h || 0 : 0;
+        if (!(o.qty > 0) && !(o.gaps > 0) && !(runH > 0.05)) return;       // лінія вчора не працювала — рядка немає
+        var u = (snBy[l.id] && snBy[l.id].unit_label) || 'шт';
+        var extra = 'роботи: ' + fmtNum(runH, 1) + ' год' + (runH > 0.05 && o.qty > 0 ? ' · ' + fmtNum(o.qty / runH, 0) + ' ' + u + ' за годину роботи' : '') +
+          (o.gaps ? ' · мікрозупинок: ' + o.gaps + ' (' + (o.gap_s >= 90 ? fmtNum(o.gap_s / 60, 0) + ' хв' : fmtNum(o.gap_s, 0) + ' с') + ')' : '');
+        outHtml.push(trHtml(['<b>' + esc(fmtNum(o.qty, 0) + ' ' + u) + '</b>', esc(l.name) + small(extra)]));
+        outText.push('— ' + l.name + ': ' + fmtNum(o.qty, 0) + ' ' + u + ' (' + extra + ')');
+      });
+      if (outHtml.length || devOff.length) {
+        var ot = 'Датчики ліній: випуск за вчора (' + K.fmtD(K.start(yKey)) + ')';
+        var offNotes = devOff.map(function (dv) {
+          return 'Контролер «' + (dv.name || dv.id) + '» не на звʼязку з ' + K.fmtDT(dv.seen) +
+            ': стан його ліній ведуть кнопками на планшеті, випуск не рахується. Перевірте живлення шафи та Wi-Fi.';
+        });
+        html += h2(ot) + offNotes.map(function (t) { return '<p style="margin:8px 0;color:' + C.due + ';font-weight:bold;">' + esc(t) + '</p>'; }).join('') +
+          (outHtml.length ? tableHtml(outHtml) : '');
+        text += '\n' + ot.toUpperCase() + '\n' + offNotes.map(function (t) { return 'УВАГА. ' + t + '\n'; }).join('') +
+          (outText.length ? outText.join('\n') + '\n' : '');
       }
       if (running.length) {
         var rt = 'Без завершення зміни понад ' + fmtNum(S.long_run_hours) + ' год (' + running.length + ')';
@@ -4440,7 +4470,8 @@ var LinesCore = (function () {
         to: recipients('digest'), has_content: hasContent,
         counts: { due: dueItems.length, soon: soonItems.length, failed: failed.length, repairs: repairs, uncovered: uncovered,
           long_runs: longRuns, running_long: running.length, stops: stopEvents.length,
-          auth: authN, auth_weak: weakAll.length, staff_stale: !!stale }
+          auth: authN, auth_weak: weakAll.length, staff_stale: !!stale,
+          output_lines: outHtml.length, devices_offline: devOff.length }
       };
     }
 

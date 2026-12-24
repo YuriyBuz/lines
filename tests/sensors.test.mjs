@@ -631,6 +631,53 @@ describe('датчики: випуск по годинах, мікрозупин
   });
 });
 
+describe('датчики: щоденний звіт', () => {
+  test('випуск за вчора з темпом і мікрозупинками; контролер, що замовк, — попередження і привід надіслати лист', () => {
+    const f = plant('2026-09-15T07:00:00Z');                    // 10:00 за Києвом
+    f.ev('run');
+    f.ok(f.ctl.post());
+    for (let i = 0; i < 30; i++) { f.tick(60); f.ctl.pulse(1, 40, 55); if (i === 12) f.ctl.gap(1, 25); f.ok(f.ctl.post()); }
+    f.tick(60); f.ev('off');
+    f.setNow('2026-09-16T05:00:00Z');                           // наступного ранку контролер на звʼязку
+    f.ok(f.ctl.post());
+    let d = f.app.buildDigest();
+    assert.match(d.text, /ДАТЧИКИ ЛІНІЙ: ВИПУСК ЗА ВЧОРА \(15\.09\.2026\)\n— Лінія 1: 1\s200 шт \(роботи: 0,5 год · 2\s3\d\d шт за годину роботи · мікрозупинок: 1 \(25 с\)\)/);
+    assert.match(d.html, /<b>1\s200 шт<\/b>/);
+    assert.equal(d.counts.output_lines, 1); assert.equal(d.counts.devices_offline, 0);
+    assert.doesNotMatch(d.text, /не на звʼязку/);
+    // контролер мовчить довше порога (12 хв) → попередження; лист іде, навіть якщо інших приводів немає
+    f.tick(20 * 60);
+    d = f.app.buildDigest();
+    assert.match(d.text, /УВАГА\. Контролер «Шафа · A5» не на звʼязку з 16\.09\.2026 08:00: стан його ліній ведуть кнопками на планшеті/);
+    assert.match(d.html, /не на звʼязку з 16\.09\.2026 08:00/);
+    assert.equal(d.counts.devices_offline, 1);
+    assert.equal(d.has_content, true);
+    // контролер, який ще жодного разу не підключався, порушенням не вважається; вимкнений — теж
+    f.ok(f.admin('save', { table: 'devices', row: { id: 'B1', name: 'Новий контролер' } }));
+    f.ok(f.admin('save', { table: 'sensors', row: { id: 'S9', device_id: 'B1', channel: 1, line_id: 'L2' } }));
+    assert.equal(f.app.buildDigest().counts.devices_offline, 1);
+    f.ok(f.admin('save', { table: 'devices', row: { id: 'A5', active: false } }));
+    assert.equal(f.app.buildDigest().counts.devices_offline, 0);
+  });
+  test('тихий день: контролер на звʼязку — листа без приводу немає; замовк — це вже привід', () => {
+    const f = plant('2026-09-15T07:00:00Z');
+    f.ok(f.ctl.post());
+    let d = f.app.buildDigest();
+    assert.equal(d.has_content, false);
+    assert.doesNotMatch(d.text, /ДАТЧИКИ ЛІНІЙ/, 'випуску за вчора немає — розділу немає');
+    f.tick(13 * 60);
+    d = f.app.buildDigest();
+    assert.equal(d.has_content, true);
+    assert.match(d.text, /ДАТЧИКИ ЛІНІЙ: ВИПУСК ЗА ВЧОРА \(14\.09\.2026\)\nУВАГА\. Контролер «Шафа · A5» не на звʼязку з 15\.09\.2026 10:00/);
+  });
+  test('без датчиків розділу у звіті немає', () => {
+    const f = fixture('2026-09-15T07:00:00Z');
+    const d = f.app.buildDigest();
+    assert.doesNotMatch(d.text, /ДАТЧИКИ ЛІНІЙ/);
+    assert.equal(d.counts.output_lines, 0); assert.equal(d.counts.devices_offline, 0);
+  });
+});
+
 describe('датчики: довідник «Датчики»', () => {
   test('перевірки: контролер, вхід 1–16, лінія, один активний датчик на вхід і на лінію, лічильник тієї ж лінії', () => {
     const f = plant();
