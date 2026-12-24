@@ -750,6 +750,43 @@ describe('датчики: випуск по годинах, мікрозупин
     assert.equal(d.output.L1.gaps, 3); assert.equal(d.output.L1.gap_s, 47);
   });
 
+  test('запуск підтвердився вже після межі години: рядок попередньої години не перезаписується, запізнілі вироби — у поточній', () => {
+    const f = running('2026-09-15T06:40:00Z');
+    f.tick(60); f.ctl.pulse(1, 100, 50);
+    f.ok(f.ctl.post());                                         // 06:41 — 100 шт за годину 06
+    f.setNow('2026-09-15T06:50:00Z');
+    assert.equal(f.ok(f.ctl.post()).events, 1);                 // простій від датчика
+    // лінія пішла о 06:59:50; перше повідомлення нової години бачить лише початок потоку
+    f.setNow('2026-09-15T07:00:05Z'); f.ctl.pulse(1, 3, 15, 2);
+    assert.equal(f.ok(f.ctl.post()).events, 0);
+    let out = f.rows('output');
+    assert.equal(out.length, 1); assert.equal(out[0].id, 'S1.2026091506'); assert.equal(out[0].pulses, 100);
+    assert.equal(f.sensor().pend, 3);
+    // наступне повідомлення підтверджує запуск «заднім числом» — з 06:59:50
+    f.setNow('2026-09-15T07:01:05Z'); f.ctl.pulse(1, 40, 0, 2);
+    assert.equal(f.ok(f.ctl.post()).events, 1);
+    assert.equal(iso(f.events().at(-1).ts), '2026-09-15T06:59:50.000Z');
+    out = f.rows('output');
+    assert.deepEqual(out.map((r) => [r.id, r.pulses]), [['S1.2026091506', 100]], 'рядок за годину 06 — той самий, один');
+    const s = f.sensor();
+    assert.equal(iso(s.h_ts), '2026-09-15T07:00:00.000Z'); assert.equal(s.h_pulses, 43);
+    const d = f.ok(f.admin('dashboard', { days: 1 }));
+    assert.equal(d.output.L1.pulses, 143, 'нічого не загублено й не подвоєно');
+    // те саме, коли «Працює» натиснула людина, а непідтверджені вироби були ще в попередній годині
+    const g = running('2026-09-15T06:40:00Z');
+    g.tick(60); g.ctl.pulse(1, 100, 50);
+    g.ok(g.ctl.post());
+    g.setNow('2026-09-15T06:50:00Z'); g.ok(g.ctl.post());
+    g.setNow('2026-09-15T07:00:05Z'); g.ctl.pulse(1, 2, 15, 12);
+    g.ok(g.ctl.post());
+    g.tick(5); g.ev('run', { operator: 'Олена' });
+    g.tick(60); g.ctl.pulse(1, 30, 50);
+    g.ok(g.ctl.post());
+    assert.deepEqual(g.rows('output').map((r) => [r.id, r.pulses]), [['S1.2026091506', 100]]);
+    assert.equal(g.sensor().h_pulses, 32);
+    assert.equal(g.ok(g.admin('dashboard', { days: 1 })).output.L1.pulses, 132);
+  });
+
   test('доба минула → показник «Приріст» повʼязаного лічильника (один раз), регламент за лічильником його бачить', () => {
     const f = plant('2026-09-15T20:00:00Z');                    // 23:00 за Києвом
     f.save('meters', { id: 'M1', line_id: 'L1', name: 'Вироблено, шт', unit_label: 'шт', mode: 'inc' });

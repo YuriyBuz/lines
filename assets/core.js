@@ -3277,8 +3277,13 @@ var LinesCore = (function () {
         B = { ts: null, pulses: 0, qty: 0, gaps: 0, gap_s: 0 };
       };
       var flushD = function () { sensorDayReading(s, day, dayQty); day = ''; dayQty = 0; };
+      // Запуск, підтверджений «заднім числом», охоплює час до попереднього повідомлення. Години, давніші за годину
+      // попереднього повідомлення, уже записано у «Випуск» — їхні рядки перезаписувати не можна (читання бере останній
+      // рядок за id): такі вироби йдуть у найдавнішу ще не записану годину
+      var hFloor = hourOf(floor);
       var put = function (h, n, g, gs) {
-        if (B.ts !== null && h < B.ts) h = B.ts;                       // запізнілий проміжок — у поточну годину, а не назад
+        if (h < hFloor) h = hFloor;
+        if (B.ts !== null && h < B.ts) h = B.ts;
         if (B.ts !== null && h > B.ts) flushH();
         if (B.ts === null) B.ts = h;
         B.pulses += n; B.qty = r4(B.qty + n * factor); B.gaps += g; B.gap_s += gs;
