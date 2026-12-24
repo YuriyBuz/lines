@@ -1861,7 +1861,7 @@
       UI.field.number({ name: 'stop_sec', label: 'Простій, якщо продукції немає', value: x ? x.stop_sec : null, unit: 'с', placeholder: String(S.sensor_stop_sec || 120),
         hint: 'Коротші паузи — мікрозупинки. Порожньо — загальне налаштування' }) +
       UI.field.number({ name: 'start_count', label: 'Запуск після простою', value: x ? x.start_count : null, unit: 'виробів', placeholder: String(S.sensor_start_count || 3),
-        hint: 'Скільки виробів поспіль означають, що лінія знову працює' }) +
+        hint: 'Не менше стількох виробів поспіль (і потік не коротший за ' + (S.sensor_resume_sec === 0 ? 0 : (S.sensor_resume_sec || 20)) + ' с) — лінія знову працює' }) +
       UI.field.number({ name: 'micro_sec', label: 'Мікрозупинка від', value: x ? x.micro_sec : null, unit: 'с', placeholder: '10', hint: 'Найкоротша пауза, яку рахувати мікрозупинкою' }) +
       UI.field.select({ name: 'meter_id', label: 'Лічильник для регламенту ТО', value: x ? x.meter_id : '', placeholder: '— не вести —', options: meterOpts(line0),
         hint: 'Добовий випуск додаватиметься до цього лічильника (тип «Приріст») — для робіт ТО «кожні N виробів»' }) +
@@ -2636,6 +2636,8 @@
   var TZS = ['Europe/Kyiv', 'Europe/Warsaw', 'Europe/Bucharest', 'Europe/Berlin', 'Europe/London', 'UTC'];
   function settingField(m, val) {
     var name = 's_' + m.key, lab = SLABEL[m.key] || m.key, hint = m.note || '';
+    // у групі «Датчики ліній» уточнення «Датчик лінії: …» зайве (воно для аркуша «Налаштування»)
+    if (/^sensor_/.test(m.key)) hint = hint.replace(/^Датчик лінії: /, '').replace(/^./, function (c) { return c.toUpperCase(); });
     switch (m.type) {
       case 'bool': return UI.field.check({ name: name, label: lab, value: !!val, hint: hint, className: 'span-2' });
       case 'num':
