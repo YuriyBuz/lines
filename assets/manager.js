@@ -448,7 +448,6 @@
       add('Продукт / формат', t(r.product));
       add('Оператор', t(r.operator));
       add(r.auth === 'sensor' ? 'Хто зафіксував' : 'Підтвердження особи', authBadge(r.auth, { full: true }));
-      if (r.auth === 'sensor') add('Пристрій', t(r.device));
       add('Примітка', t(r.note));
       if (r.flag) add('Позначка', UI.badge(lbl('flag', r.flag), r.flag === 'forced' ? 'soon' : 'bad'));
       add('Мотогодини лінії', r.cum_h !== null && r.cum_h !== undefined ? esc(nf(r.cum_h, 1)) : '');
@@ -898,7 +897,9 @@
         if (r.total) return '';
         var o = out[r.l.id];
         if (!o) return '<span class="dim">—</span>';
-        var run = r.h.run || 0;
+        // темп — за дні, коли датчик уже рахував: інакше роботу до його встановлення поділило б на той самий випуск
+        var run = 0, byDay = o.by_day || {};
+        ((d.daily || {})[r.l.id] || []).forEach(function (x) { if (byDay[x.day] > 0) run += (x.hours && x.hours.run) || 0; });
         return '<b class="num">' + esc(fmt.num(o.qty, 0)) + '</b> <span class="dim">' + esc(unitOf(r.l.id)) + '</span>' +
           (run > 0.05 && o.qty > 0 ? '<small class="dim">' + esc(fmt.num(o.qty / run, 0) + ' ' + unitOf(r.l.id) + '/год роботи') + '</small>' : '') +
           (o.gaps ? '<small class="dim">' + esc('мікрозупинок: ' + o.gaps + ' · ' + fmt.duration(o.gap_s * 1000)) + '</small>' : '');
@@ -917,7 +918,8 @@
         } }
       ]), rows, { cls: 'm-rep m-wide', empty: 'Ліній немає', attrs: function (r) {
         return r.total ? { class: 'm-tot' } : { 'data-open': 'L|' + r.l.id, class: 'clickable', tabindex: '0', title: 'Журнал лінії за період' };
-      } }) + '<p class="dim small m-note">Ремонти — переходи лінії в стан «Ремонт» і час у ньому. Роботи — записи налаштувань, ремонтів, ТО і ППР; простій за роботами — сума поля «Простій лінії, хв» у цих записах.</p>';
+      } }) + '<p class="dim small m-note">Ремонти — переходи лінії в стан «Ремонт» і час у ньому. Роботи — записи налаштувань, ремонтів, ТО і ППР; простій за роботами — сума поля «Простій лінії, хв» у цих записах.' +
+        (out ? ' Випуск — за даними датчика на виході лінії; темп — за дні, коли датчик рахував.' : '') + '</p>';
     }
     function unitsHtml() {
       if (st.wErr) return '<div class="list"><div class="list-empty">Роботи за період не завантажено</div></div>';
@@ -1853,7 +1855,8 @@
       UI.field.select({ name: 'device_id', label: 'Контролер', value: x ? x.device_id : (devs.length === 1 ? devs[0].id : ''), required: true, placeholder: '— оберіть контролер —',
         options: devs.map(function (d) { return { value: d.id, label: d.name + ' (' + d.id + ')' }; }) }) +
       UI.field.number({ name: 'channel', label: 'Вхід контролера (DI)', value: x ? x.channel : null, required: true, hint: 'Номер входу, до якого підключено датчик: 1–16' }) +
-      UI.field.text({ name: 'unit_label', label: 'Одиниця', value: x ? x.unit_label : 'шт', maxLength: 20, datalist: ['шт', 'ящ', 'уп', 'кг', 'л'] }) +
+      UI.field.text({ name: 'unit_label', label: 'Одиниця', value: x ? x.unit_label : 'шт', maxLength: 20, datalist: ['шт', 'ящ', 'уп', 'кг', 'л'],
+        placeholder: 'шт', hint: 'У чому рахувати випуск. Порожньо — шт' }) +
       UI.field.number({ name: 'factor', label: 'Одиниць на імпульс', value: x ? x.factor : null, placeholder: '1', hint: '1 — датчик бачить кожен виріб; 12 — якщо рахує ящики по 12' }) +
       UI.field.number({ name: 'stop_sec', label: 'Простій, якщо продукції немає', value: x ? x.stop_sec : null, unit: 'с', placeholder: String(S.sensor_stop_sec || 120),
         hint: 'Коротші паузи — мікрозупинки. Порожньо — загальне налаштування' }) +

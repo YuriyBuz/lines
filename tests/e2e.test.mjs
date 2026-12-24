@@ -2270,6 +2270,27 @@ if (skip) {
       await page.waitForFunction(() => /на зв.язку ·/.test((document.querySelector('#m-sensors ~ .m-card') || document.body).textContent), null, { timeout: 20000 });
       assert.match(await page.textContent('#m-sensors ~ .m-card'), /virtual 1\.0 · Wi-Fi -\d+ дБм/);
       assert.deepEqual(await H.horizontalOverflow(page), { over: 0, wide: [] });
+
+      // лінія 2 працює, датчик рахує ящики по 12: в «Огляді» — випуск у стані ліній і стовпець «Випуск (датчик)» у звіті
+      let off = 0;
+      srv.project.inspect.clock.set(() => Date.now() + off);
+      vc.now = () => Date.now() + off;
+      assert.equal((await post(srv, { action: 'event', line_id: 'L2', state: 'run', operator: 'Ігор Мельник', staff_id: 'S2' })).ok, true);
+      off += 60000; vc.pulse(3, 25, { over: 50 });
+      assert.equal((await vc.post()).ok, true);
+      await page.goto(srv.url + '#/m/overview');
+      await page.waitForSelector('.m-rep .m-rep-out b', { timeout: 20000 });
+      const head = await page.$$eval('.m-rep thead th', (ths) => ths.map((th) => th.textContent.trim()));
+      assert.ok(head.includes('Випуск (датчик)'), head.join(' | '));
+      const cells = await page.$$eval('.m-rep tbody tr', (trs) => trs.map((tr) => [(tr.querySelector('.m-rt-main') || tr).textContent.trim(),
+        tr.querySelector('.m-rep-out') ? tr.querySelector('.m-rep-out').textContent.replace(/\s+/g, ' ').trim() : null]));
+      const l2 = cells.find((c) => /№2/.test(c[0]));
+      assert.match(l2[1], /^300 шт/);
+      assert.equal(cells.find((c) => /№1/.test(c[0]))[1], '—', 'лінія без датчика');
+      // «Стан ліній» — з bootstrap планшета (оновлюється сам раз на refresh_sec; тут — одразу)
+      await page.evaluate(() => App.refresh());
+      await page.waitForFunction(() => /випуск 300 шт/.test(document.body.textContent), null, { timeout: 15000 });
+      assert.deepEqual(await H.horizontalOverflow(page), { over: 0, wide: [] });
     }));
   });
 
