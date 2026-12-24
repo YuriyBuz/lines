@@ -557,6 +557,93 @@ describe('датчики: стан лінії', () => {
     assert.equal(f.sensor().pend, 0); assert.equal(f.sensor().h_pulses, 67); assert.equal(f.sensor().ignored || 0, 0);
   });
 
+  test('пауза, довша за поріг, закінчилася ще до повідомлення (вмістилася між повідомленнями) — простій і відновлення записуються заднім числом', () => {
+    const f = running();
+    f.tick(60); f.ctl.pulse(1, 30, 50);
+    f.ok(f.ctl.post());
+    const lastBefore = f.t;
+    f.tick(110);
+    assert.equal(f.ok(f.ctl.post()).events, 0, '110 с тиші — ще не простій');
+    // через 40 с лінія пішла знову: пауза 150 с не потрапила на жодну перевірку
+    f.tick(100); f.ctl.pulse(1, 25, 60).gap(1, 150);
+    const first = f.t - 60000;
+    assert.equal(f.ok(f.ctl.post()).events, 2);
+    const evs = f.events();
+    assert.deepEqual(evs.map((e) => e.state), ['run', 'stop', 'run']);
+    assert.equal(iso(evs[1].ts), iso(lastBefore)); assert.equal(evs[1].auth, 'sensor'); assert.equal(evs[1].reason, '');
+    assert.match(evs[1].note, /після завершення паузи/);
+    assert.equal(iso(evs[2].ts), iso(first)); assert.equal(evs[2].auth, 'sensor');
+    assert.equal(f.line().cur_state, 'run');
+    assert.equal(f.sensor().h_pulses, 55);
+    assert.equal(f.sensor().h_gaps || 0, 0, 'пауза, що стала простоєм, — не мікрозупинка');
+    assert.equal(f.ok(f.call('bootstrap')).status.L1.need_reason, false, 'лінія працює — про причину минулого простою не питаємо');
+  });
+
+  test('контролер був не на звʼязку, а лінія в цей час стояла: простій — від останнього виробу, запуск — коли потік підтвердиться', () => {
+    const f = running();
+    f.tick(60); f.ctl.pulse(1, 30, 50);
+    f.ok(f.ctl.post());
+    const lastBefore = f.t;
+    f.tick(1500); f.ctl.pulse(1, 1, 5);                        // 25 хв без повідомлень; щойно пройшов один виріб
+    const one = f.t - 5000;
+    assert.equal(f.ok(f.ctl.post()).events, 1);
+    let evs = f.events();
+    assert.deepEqual(evs.map((e) => e.state), ['run', 'stop']);
+    assert.equal(iso(evs[1].ts), iso(lastBefore));
+    assert.equal(f.sensor().pend, 1);
+    assert.equal(f.ok(f.call('bootstrap')).status.L1.need_reason, true);
+    f.tick(30); f.ctl.pulse(1, 20, 28);
+    assert.equal(f.ok(f.ctl.post()).events, 1);
+    evs = f.events();
+    assert.equal(evs[2].state, 'run'); assert.equal(iso(evs[2].ts), iso(one));
+    assert.equal(f.sensor().h_pulses, 51);
+    // а якщо виріб так і лишився один — лінія стоїть далі
+    const g = running();
+    g.tick(60); g.ctl.pulse(1, 30, 50); g.ok(g.ctl.post());
+    g.tick(1500); g.ctl.pulse(1, 1, 5);
+    assert.equal(g.ok(g.ctl.post()).events, 1);
+    g.tick(130); g.ok(g.ctl.post());
+    assert.equal(g.line().cur_state, 'stop'); assert.equal(g.events().length, 2); assert.equal(g.sensor().ignored, 1);
+  });
+
+  test('людина натиснула «Працює», звʼязку з контролером не було, продукція пішла лише за 10 хв — «Немає продукції після запуску» заднім числом', () => {
+    const f = plant();
+    f.ok(f.ctl.post());
+    f.tick(60); f.ev('run', { operator: 'Олена' });
+    const pressed = f.t;
+    f.tick(660); f.ctl.pulse(1, 40, 55);
+    const first = f.t - 55000;
+    assert.equal(f.ok(f.ctl.post()).events, 2);
+    const evs = f.events();
+    assert.deepEqual(evs.map((e) => e.state), ['run', 'stop', 'run']);
+    assert.equal(iso(evs[1].ts), iso(pressed)); assert.match(evs[1].reason, /Немає продукції після запуску/); assert.equal(evs[1].reason_auth, 'sensor');
+    assert.equal(iso(evs[2].ts), iso(first));
+  });
+
+  test('контролер перезапустився (зникало живлення), лінію після цього запустили: простій — від останнього виробу до першого після запуску', () => {
+    const f = running();
+    f.tick(60); f.ctl.pulse(1, 30, 50);
+    f.ok(f.ctl.post());
+    const lastBefore = f.t;
+    f.tick(3600); f.ctl.reboot().pulse(1, 18, 40);             // годину не було живлення; після запуску — 18 виробів
+    const first = f.t - 40000;
+    assert.equal(f.ok(f.ctl.post()).events, 2);
+    const evs = f.events();
+    assert.deepEqual(evs.map((e) => e.state), ['run', 'stop', 'run']);
+    assert.equal(iso(evs[1].ts), iso(lastBefore)); assert.match(evs[1].note, /Контролер перезапускався/);
+    assert.equal(iso(evs[2].ts), iso(first));
+    assert.equal(f.sensor().h_pulses + f.rows('output').reduce((a, r) => a + r.pulses, 0), 48);
+    // без живлення була лише шафа, лінія працювала: керівник анулює обидві події — лінія знову «Працює» від початку,
+    // і датчик їх не відтворює
+    const started = evs[0].ts;
+    f.ok(f.admin('void', { table: 'events', id: evs[2].id, ts: evs[2].ts }));
+    f.ok(f.admin('void', { table: 'events', id: evs[1].id, ts: evs[1].ts }));
+    assert.equal(f.line().cur_state, 'run'); assert.equal(iso(f.line().cur_since), iso(started));
+    f.tick(60); f.ctl.pulse(1, 30, 55);
+    assert.equal(f.ok(f.ctl.post()).events, 0);
+    assert.deepEqual(f.events().filter((e) => !e.void).map((e) => e.state), ['run']);
+  });
+
   test('датчик зупинив лінію, а людина невдовзі ставить «Ремонт» / «Миття» / завершує зміну — причина простою береться з цього стану', () => {
     const stopped = () => {
       const f = running();
@@ -748,6 +835,51 @@ describe('датчики: випуск по годинах, мікрозупин
     assert.equal(s.h_gaps, 3); assert.equal(s.h_gap_s, 47);
     const d = f.ok(f.admin('dashboard', { days: 1 }));
     assert.equal(d.output.L1.gaps, 3); assert.equal(d.output.L1.gap_s, 47);
+  });
+
+  test('пауза, що почалася до нинішнього «Працює» (ручний простій, початок зміни), — не мікрозупинка; довша за поріг простою — теж', () => {
+    const f = running();
+    f.tick(60); f.ctl.pulse(1, 20, 50);
+    f.ok(f.ctl.post());
+    // оператор сам зупинив лінію на 5 хв і сам запустив: контролер «дозвітує» цю паузу як мікропаузу
+    f.tick(5); f.ev('stop', { reason: 'Перерва' });
+    f.tick(300); f.ev('run', { operator: 'Олена' });
+    f.tick(35); f.ctl.pulse(1, 12, 25).gap(1, 315);
+    assert.equal(f.ok(f.ctl.post()).events, 0);
+    let s = f.sensor();
+    assert.equal(s.h_gaps || 0, 0); assert.equal(s.h_gap_s || 0, 0);
+    // справжня мікрозупинка після цього рахується
+    f.tick(60); f.ctl.pulse(1, 30, 55).gap(1, 14);
+    f.ok(f.ctl.post());
+    s = f.sensor();
+    assert.equal(s.h_gaps, 1); assert.equal(s.h_gap_s, 14);
+    // «Працює» натиснули вже після першого виробу — пауза перед ним однаково не мікрозупинка
+    f.tick(5); f.ev('stop', { reason: 'Перерва' });
+    f.tick(200); f.ctl.pulse(1, 1, 0);
+    f.tick(4); f.ev('run', { operator: 'Олена' });
+    f.tick(30); f.ctl.pulse(1, 15, 34).gap(1, 209);
+    assert.equal(f.ok(f.ctl.post()).events, 0);
+    s = f.sensor();
+    assert.equal(s.h_gaps, 1); assert.equal(s.h_gap_s, 14);
+    // у тому самому повідомленні — пауза від попереднього стану і справжня мікрозупинка: лишається одна, розумної тривалості
+    f.tick(60); f.ctl.pulse(1, 30, 55); f.ok(f.ctl.post());
+    f.tick(5); f.ev('stop', { reason: 'Перерва' });
+    f.tick(300); f.ev('run', { operator: 'Олена' });
+    f.tick(50); f.ctl.pulse(1, 12, 40).gap(1, 315).gap(1, 16);
+    assert.equal(f.ok(f.ctl.post()).events, 0);
+    s = f.sensor();
+    assert.equal(s.h_gaps, 2);
+    assert.ok(s.h_gap_s >= 14 + 10 && s.h_gap_s <= 14 + 30, 'друга мікрозупинка ≈ 16 с, а не 5 хв: ' + s.h_gap_s);
+    // початок зміни наступного дня: пауза від учорашнього останнього виробу — не «мікрозупинка на 14 годин»
+    const g = running('2026-09-15T15:00:00Z');
+    g.tick(60); g.ctl.pulse(1, 20, 50); g.ok(g.ctl.post());
+    g.tick(60); g.ok(g.call('checklist', { line_id: 'L1', occasion: 'end', operator: 'Олена', answers: [], then_event: { state: 'off' } }));
+    g.setNow('2026-09-16T05:00:00Z'); g.ok(g.ctl.post());
+    g.tick(60); g.ev('run', { operator: 'Олена' });
+    g.tick(40); g.ctl.pulse(1, 10, 30).gap(1, 50450);
+    assert.equal(g.ok(g.ctl.post()).events, 0);
+    assert.equal(g.sensor().h_gaps || 0, 0); assert.equal(g.sensor().h_gap_s || 0, 0);
+    assert.equal(g.rows('output').reduce((a, r) => a + r.gaps, 0), 0);
   });
 
   test('запуск підтвердився вже після межі години: рядок попередньої години не перезаписується, запізнілі вироби — у поточній', () => {

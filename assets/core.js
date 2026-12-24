@@ -28,6 +28,9 @@ var LinesCore = (function () {
                                          // інший стан («Ремонт», «Миття», «Завершити»…), пояснюється цим станом
   var SENSOR_NOFLOW_REASON = 'Немає продукції після запуску';   // причина простою, який датчик фіксує сам (див. sensorStep)
   var SENSOR_WHO = 'Датчик';
+  var SENSOR_MICRO_DEF = 10;             // «Мікрозупинка від, с», якщо для датчика не задано (типове значення прошивки)
+  var SENSOR_LATE_NOTE = 'Записано після завершення паузи: повідомлення контролера надійшло, коли лінія вже працювала';
+  var SENSOR_REBOOT_NOTE = 'Контролер перезапускався: від останнього виробу до його запуску даних датчика немає';
   var SENSOR_NEXT_REASON = { off: 'Завершення роботи', setup: 'Налаштування', repair: 'Ремонт', maint: 'ТО / ППР', clean: 'Миття' };
   var PIN_RE = /^\d{4,8}$/;
   var DEMO_SECRET = 'lines-demo-secret';   // типовий секрет (демо, тести); справжній передає хост — env.secret
@@ -3172,8 +3175,9 @@ var LinesCore = (function () {
       for (var k in nx) if (has(nx, k) && !sameVal(nx[k], row[k])) { p[k] = nx[k]; n++; }
       return n ? p : null;
     }
-    function sensorEvent(line, d, s, state, tsMs, reason) {
-      return addEventI({ line_id: line.id, state: state, ts: new Date(tsMs), device: sensorDev(d, s), reason: reason || '' }, {}, 'sensor');
+    function sensorEvent(line, d, s, state, tsMs, reason, note) {
+      return addEventI({ line_id: line.id, state: state, ts: new Date(tsMs), device: sensorDev(d, s), reason: reason || '', note: note || '' },
+        {}, 'sensor');
     }
     /* один датчик, одне повідомлення контролера: приріст імпульсів → стан лінії → година й доба випуску.
        x — канал {n, idle, first, gaps, gap_s, blk}; prevSeen — коли оброблено попереднє повідомлення контролера (мс);
@@ -3218,6 +3222,25 @@ var LinesCore = (function () {
         var need = s.start_count > 0 ? Math.round(s.start_count) : S.sensor_start_count;
         var st = line.cur_state || 'off', since = line.cur_since ? line.cur_since.getTime() : -Infinity;
         var wasRun = st === 'run', minTs = t - MAX_BACKDATE + DAY;        // давнішого часу подія не прийме (clampTs)
+        var prevLast = s.last_pulse ? s.last_pulse.getTime() : null;     // останній імпульс до цього повідомлення
+        var bySensor = false;                                             // поточну подію щойно створив датчик
+        if (st === 'run') {
+          // «Працює» поставила людина, поки потік ще не був підтверджений: вироби перед цим — теж продукція
+          if (pend > 0) count(pend, pendSince === null ? floor : pendSince, prevLast === null ? floor : prevLast);
+          pend = 0; pendSince = null;
+          // Пауза, довша за поріг простою, закінчилася ще до цього повідомлення: вмістилася між двома повідомленнями
+          // або контролер був не на звʼязку чи без живлення. Між останнім відомим імпульсом і першим новим продукції не
+          // було — простій записуємо «заднім числом», а нові імпульси далі підтверджують запуск, як після простою.
+          // Якщо після «Працює» продукції не було зовсім — простій триває від самого запуску (причину називає датчик)
+          if (delta > 0) {
+            var hadFlow = prevLast !== null && prevLast >= since;
+            var gapFrom = Math.max(hadFlow ? prevLast : since, minTs);
+            if (firstPulse - gapFrom >= stopMs) {
+              sensorEvent(line, d, s, 'stop', gapFrom, hadFlow ? '' : SENSOR_NOFLOW_REASON, sameBoot ? SENSOR_LATE_NOTE : SENSOR_REBOOT_NOTE);
+              events++; st = 'stop'; since = gapFrom; bySensor = true;
+            }
+          }
+        }
         if (st !== 'run') {
           // стан змінили вручну після початку потоку — відлік потоку заново
           if (pend > 0 && (pendSince === null || pendSince < since)) { dropped += pend; pend = 0; pendSince = null; }
@@ -3226,7 +3249,7 @@ var LinesCore = (function () {
             // до натискання) — це залишок попередньої роботи: у випуск ідуть, запуску не підтверджують. Простій, який
             // зафіксував сам датчик, почався з останнього виробу — хвоста в нього немає
             var tail = lastPulse <= since;
-            if (!tail && lastPulse <= since + S.sensor_tail_sec * 1000) {
+            if (!tail && !bySensor && lastPulse <= since + S.sensor_tail_sec * 1000) {
               var cur = line.cur_event && line.cur_since ? findLog('events', line.cur_event, line.cur_since) : null;
               tail = !(cur && cur.auth === 'sensor');
             }
@@ -3245,12 +3268,7 @@ var LinesCore = (function () {
               events++; st = 'run'; since = pendSince; pend = 0; pendSince = null;
             } else if (lastPulse === null || t - lastPulse >= stopMs) { dropped += pend; pend = 0; pendSince = null; }     // потік не підтвердився
           }
-        } else {
-          // «Працює» поставила людина, поки потік ще не був підтверджений: вироби перед цим — теж продукція
-          if (pend > 0) count(pend, pendSince === null ? floor : pendSince, s.last_pulse ? s.last_pulse.getTime() : floor);
-          pend = 0; pendSince = null;
-          count(delta, firstPulse, lastPulse);
-        }
+        } else count(delta, firstPulse, lastPulse);
         if (st === 'run') {
           // продукції немає довше порога: простій почався з останнього імпульсу. Якщо після «Працює» (його натиснула
           // людина) продукції не було зовсім — простій триває з того самого моменту, і причину датчик називає сам:
@@ -3259,8 +3277,20 @@ var LinesCore = (function () {
           var ref = Math.max(noFlow ? -Infinity : lastPulse, since, minTs);
           if (t - ref >= stopMs) { sensorEvent(line, d, s, 'stop', ref, noFlow ? SENSOR_NOFLOW_REASON : ''); events++; st = 'stop'; }
         }
-        // мікрозупинка — пауза, що почалася й закінчилася в «Працює»; паузу, яка стала простоєм, двічі не рахуємо
+        // Мікрозупинка — пауза, що почалася й закінчилася в межах того самого «Працює» і коротша за поріг простою;
+        // паузу, яка стала простоєм, двічі не рахуємо
         if (!(wasRun && st === 'run' && !events)) { dGaps = 0; dGapS = 0; }
+        else if (dGaps > 0) {
+          var mgSec = s.micro_sec > 0 ? s.micro_sec : SENSOR_MICRO_DEF;
+          // Перша пауза в повідомленні почалася ще до нинішнього «Працює» (лінію запустили після простою чи на початку
+          // зміни) — це не мікрозупинка: контролер про стан лінії не знає і звітує її як звичайну паузу між імпульсами
+          if (sameBoot && prevLast !== null && prevLast < since && firstPulse !== null) {
+            var lead = (firstPulse - prevLast) / 1000;
+            if (lead >= mgSec - 3) { dGaps -= 1; dGapS = dGaps > 0 ? Math.max(dGaps * mgSec, Math.round(dGapS - lead)) : 0; }
+          }
+          // довша за поріг простою пауза мікрозупинкою не буває (коли вона була — невідомо: звʼязку з контролером не було)
+          if (dGaps > 0 && dGapS >= dGaps * stopMs / 1000) { dGaps = 0; dGapS = 0; }
+        }
       } else {
         // лінію вимкнено: стан не ведеться, лічильник просто рахує
         pend = 0; pendSince = null; dGaps = 0; dGapS = 0;
